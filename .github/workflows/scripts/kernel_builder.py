@@ -464,8 +464,12 @@ class KernelBuilder(KernelProfile):
 
         # The `builtin` branch already integrates SUSFS on the KernelSU side,
         # so only production glue is applied here: the quiet log patch.
-        # Upstream natively carries the priority uid filter Kconfig option and
-        # guards (issue #1045, commit de9bc7e).
+        # That patch anchors kernel/Kbuild. kbuild ignores kernel/Makefile
+        # when Kbuild is present, and Makefile is only the manual wrapper.
+        # Upstream guards susfs_set_priority_uid_filter and
+        # susfs_parse_priority_app_strings with
+        # CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER (issue #1045). Mount-only
+        # leaves that symbol off, so those calls are not compiled.
         # Filesystem support comes from the full upstream SUSFS kernel patch
         # applied in apply_susfs_patches.
         self._chdir(ksu_dir)

@@ -12,42 +12,38 @@ from kernel_builder import KernelBuilder
 
 
 QUIET_PATCH = REPO_ROOT / "patches/susfs/0001-sukisu-quiet-production.patch"
+QUIET_FLAG = ("ccflags-y += -include "
+              "$(srctree)/drivers/kernelsu/include/quiet.h\n")
+PRIORITY_UID_GUARD = "#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER"
 
-# Minimal reconstructions of the upstream `builtin` branch sources around
-# each glue anchor. The context lines are byte-identical to upstream
-# de9bc7e6; any upstream change to them must fail the patch closed.
-BUILTIN_MAKEFILE = """obj-$(CONFIG_KSU) := ksu.o
-ksu-y := ksu_main.o
+# Byte-identical to the upstream `builtin` Kbuild around the quiet-patch
+# anchor. kbuild reads Kbuild and ignores kernel/Makefile when both exist.
+# Any edit to these lines must fail the patch closed.
+BUILTIN_KBUILD = """\
+kernelsu-y := core/init.o
 
-ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
-ccflags-y += -I$(objtree)/security/selinux -include $(srctree)/include/uapi/asm-generic/errno.h
+CFLAGS_core/init.o += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
+CFLAGS_core/init.o += -I$(objtree)/security/selinux
 
-ifeq ($(filter /%,$(src)),)
-KSU_KERNEL_DIR := $(srctree)/$(src)
-else
-KSU_KERNEL_DIR := $(src)
-endif
+MDIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+KSU_KBUILD_DIR := $(MDIR)/kbuild-config
 """
 
-BUILTIN_DISPATCH = """#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
-        case CMD_SUSFS_ADD_OPEN_REDIRECT:
-            susfs_add_open_redirect(arg);
-            return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
-#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-        case CMD_SUSFS_ADD_SUS_MAP:
-            susfs_add_sus_map(arg);
-            return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
-#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-        case CMD_SUSFS_SET_PRIORITY_UID_FILTER:
-            susfs_set_priority_uid_filter(arg);
-            return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-        case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING:
-            susfs_set_avc_log_spoofing(arg);
-            return 0;
-"""
+# Call sites from builtin supercall.c and pkg_observer.c. The live checkout
+# test reads those files; these excerpts keep the guard check honest offline.
+BUILTIN_REBOOT_GUARD = (
+    "#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n"
+    "\t\tcase CMD_SUSFS_SET_PRIORITY_UID_FILTER:\n"
+    "\t\t\tsusfs_set_priority_uid_filter(arg);\n"
+    "\t\t\treturn 0;\n"
+    "#endif // CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n"
+)
+BUILTIN_OBSERVER_GUARD = (
+    "#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n"
+    "\t// Renew the priority uid bitmap filter after packages.list changed\n"
+    "\tsusfs_parse_priority_app_strings();\n"
+    "#endif\n"
+)
 
 
 class BuiltinIntegrationTests(unittest.TestCase):
@@ -79,35 +75,49 @@ class BuiltinIntegrationTests(unittest.TestCase):
         builder.shell.cwd = str(root)
         builder._apply_patch_file(patch)
 
+    def _assert_priority_uid_call_guarded(self, text, call):
+        # Mount-only leaves the option unset. Every call must sit inside the
+        # guard, or the builtin compile emits an implicit declaration.
+        self.assertIn(call, text)
+        for part in text.split(call)[:-1]:
+            window = part[-500:]
+            self.assertGreater(
+                window.rfind(PRIORITY_UID_GUARD), window.rfind("#endif"), call)
+
     def test_quiet_patch_includes_srctree_quiet_header_once(self):
         # $(KSU_KERNEL_DIR) expanded empty in these flag evaluations and broke
-        # every KernelSU object; the include must use the always-defined
-        # $(srctree) path through the setup.sh symlink instead.
-        for extra in ("", "\nksu-y += future.o\n"):
+        # every KernelSU object. The include must use the always-defined
+        # $(srctree) path through the drivers/kernelsu symlink, and it must
+        # land in Kbuild: that is the file kbuild compiles.
+        for extra in ("", "\nkernelsu-y += future.o\n"):
             with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 self._apply_to_tree(
-                    root, {"kernel/Makefile": BUILTIN_MAKEFILE + extra},
+                    root, {"kernel/Kbuild": BUILTIN_KBUILD + extra},
                     QUIET_PATCH)
-                text = (root / "kernel/Makefile").read_text(encoding="utf-8")
-                flag = ("ccflags-y += -include "
-                        "$(srctree)/drivers/kernelsu/include/quiet.h\n")
-                self.assertEqual(text.count(flag), 1)
+                text = (root / "kernel/Kbuild").read_text(encoding="utf-8")
+                self.assertEqual(text.count(QUIET_FLAG), 1)
                 self.assertNotIn("KSU_KERNEL_DIR)/include/quiet.h", text)
-                self.assertEqual(
-                    text.replace(flag, ""), BUILTIN_MAKEFILE + extra)
+                self.assertEqual(text.replace(QUIET_FLAG, ""), BUILTIN_KBUILD + extra)
                 self.assertTrue((root / "kernel/include/quiet.h").is_file())
 
     def test_upstream_builtin_natively_guards_priority_uid_filter(self):
-        # SukiSU-Ultra builtin commit de9bc7e (issue #1045) natively adds
-        # CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER to Kconfig and guards dispatch.c
-        # so mount-only compiles warning-free without custom glue patches.
-        self.assertIn("CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER", BUILTIN_DISPATCH)
+        # builtin issue #1045 adds CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER and
+        # guards both call sites, so mount-only compiles without a KernelSU
+        # glue patch. An unguarded call must fail this check.
+        self._assert_priority_uid_call_guarded(
+            BUILTIN_REBOOT_GUARD, "susfs_set_priority_uid_filter")
+        self._assert_priority_uid_call_guarded(
+            BUILTIN_OBSERVER_GUARD, "susfs_parse_priority_app_strings")
+        with self.assertRaises(AssertionError):
+            self._assert_priority_uid_call_guarded(
+                "susfs_set_priority_uid_filter(arg);\n",
+                "susfs_set_priority_uid_filter")
 
     def test_reapplying_glue_patches_is_fatal(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            files = {"kernel/Makefile": BUILTIN_MAKEFILE}
+            files = {"kernel/Kbuild": BUILTIN_KBUILD}
             for relative, text in files.items():
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -129,16 +139,21 @@ class BuiltinIntegrationTests(unittest.TestCase):
             # incompatibilities. No network access to mutate that source.
             subprocess.run(["git", "clone", "--shared", "--quiet",
                             os.environ["SUKISU_TEST_SOURCE"], str(checkout)], check=True)
-            self.assertTrue((checkout / "kernel/Makefile").is_file())
-            self.assertTrue((checkout / "kernel/supercall/dispatch.c").is_file())
-            # Upstream builtin branch natively carries the priority uid filter guard
-            dispatch = (checkout / "kernel/supercall/dispatch.c").read_text(encoding="utf-8")
-            self.assertIn("CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER", dispatch)
+            self.assertTrue((checkout / "kernel/Kbuild").is_file())
+            self.assertTrue((checkout / "kernel/supercall/supercall.c").is_file())
+            reboot = (checkout / "kernel/supercall/supercall.c").read_text(encoding="utf-8")
+            observer = (checkout / "kernel/manager/pkg_observer.c").read_text(encoding="utf-8")
+            self._assert_priority_uid_call_guarded(reboot, "susfs_set_priority_uid_filter")
+            self._assert_priority_uid_call_guarded(
+                observer, "susfs_parse_priority_app_strings")
             kconfig = (checkout / "kernel/Kconfig").read_text(encoding="utf-8")
             self.assertIn("config KSU_SUSFS_PRIORITY_UID_FILTER", kconfig)
 
             builder.shell.cwd = str(checkout)
             builder._apply_patch_file(QUIET_PATCH)
+            kbuild = (checkout / "kernel/Kbuild").read_text(encoding="utf-8")
+            self.assertEqual(kbuild.count(QUIET_FLAG), 1)
+            self.assertNotIn("quiet.h", (checkout / "kernel/Makefile").read_text(encoding="utf-8"))
             self.assertEqual(builder.applied_integration_patches,
                              [QUIET_PATCH.name])
             with self.assertRaisesRegex(RuntimeError, "Selected patch failed"):

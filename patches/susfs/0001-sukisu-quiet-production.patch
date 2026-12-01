@@ -5,21 +5,27 @@ KSU_DEBUG=n does not suppress upstream's unconditional pr_info calls in
 setuid and syscall hooks. Type-check these calls without evaluating their
 arguments or emitting messages; retain warning and error diagnostics.
 Scope the override to KernelSU translation units, leaving GKI untouched.
-Anchor to the errno include flags in the upstream `builtin` branch
-kernel/Makefile. The -include uses $(srctree)/drivers/kernelsu, which is
-always defined by kbuild and is the exact symlink setup.sh creates;
-$(KSU_KERNEL_DIR) must not be used here because its expansion is empty
-when these flags are evaluated, breaking every KernelSU object.
+kbuild reads kernel/Kbuild whenever that file exists and ignores the thin
+kernel/Makefile, which is only the manual out-of-tree wrapper. Anchor to
+the selinux include flags in Kbuild. The -include uses
+$(srctree)/drivers/kernelsu, which is always defined by kbuild and is the
+exact symlink the builder creates. $(KSU_KERNEL_DIR) must not be used
+here: it is unset on this builtin Kbuild, and when it used to be defined
+later in the file its expansion was empty while these flags were
+evaluated, which dropped the include and broke every KernelSU object.
 
-diff --git a/kernel/Makefile b/kernel/Makefile
---- a/kernel/Makefile
-+++ b/kernel/Makefile
-@@ -4,4 +4,5 @@
- ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
- ccflags-y += -I$(objtree)/security/selinux -include $(srctree)/include/uapi/asm-generic/errno.h
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -19,7 +19,8 @@
+ kernelsu-y := core/init.o
+ 
+ CFLAGS_core/init.o += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
+ CFLAGS_core/init.o += -I$(objtree)/security/selinux
 +ccflags-y += -include $(srctree)/drivers/kernelsu/include/quiet.h
  
- ifeq ($(filter /%,$(src)),)
+ MDIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+ KSU_KBUILD_DIR := $(MDIR)/kbuild-config
 diff --git a/kernel/include/quiet.h b/kernel/include/quiet.h
 new file mode 100644
 index 0000000..13c1c99
