@@ -24,3 +24,7 @@ the context. The original backport read an unallocated generic namespace
 slot from TCP's earlier callback. PLB registration now precedes TCP for the
 initial namespace and all later namespaces; lookups before registration
 return NULL.
+
+The `net/ipv4/sysctl_net_ipv4.c` hunk of `0001` was context-rebased for
+`android13-5.15-2026-12_r2`, which adds `static int tcp_min_rcvbuf` between its
+anchors. Only context lines changed; the BBRv3/PLB additions are identical.
