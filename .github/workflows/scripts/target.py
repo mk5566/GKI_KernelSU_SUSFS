@@ -2,11 +2,11 @@
 import hashlib
 import os
 import re
-import subprocess
 import urllib.request
 import base64
 import xml.etree.ElementTree as ET
 from abi import artifact_url
+from build_runtime import run_git
 from dataclasses import dataclass
 from config import (KSU_REPO_CONFIG, SUSFS_REPO_CONFIG, SUKISU_PATCH_REPO_CONFIG, ANYKERNEL_CONFIG,
                     LZ4_RELEASE, LZ4_REVISION, LZ4_REPO_URL, LZ4_UPSTREAM_SHA256,
@@ -24,9 +24,10 @@ GKI_RELEASES_URL = "https://source.android.com/docs/core/architecture/kernel/gki
 
 
 def _git(*args):
+    # Failures carry git's stderr, e.g. "repository ... not found" when an
+    # upstream relocates; a bare exit status hides the actual cause.
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    return subprocess.run(["git", *args], check=True, capture_output=True,
-                          text=True, timeout=120, env=env).stdout
+    return run_git(args, env=env, timeout=120).stdout
 
 
 def parse_refs(output):

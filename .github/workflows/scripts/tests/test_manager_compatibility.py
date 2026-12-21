@@ -25,6 +25,11 @@ class ManagerCompatibilityTests(unittest.TestCase):
              "static const __u32 KERNEL_SU_UAPI_VERSION = 4;", 4),
             ("uapi/supercall.h",
              "static const __u32 KERNEL_SU_UAPI_VERSION = 5;", 5),
+            # Current builtin: a define, after comments naming the constant.
+            ("uapi/supercall.h",
+             "// 7: UID policy snapshots and change notifications\n"
+             "#define KERNEL_SU_UAPI_VERSION 7\n"
+             "\t__u32 uapi_version; /* Output: KERNEL_SU_UAPI_VERSION */\n", 7),
         ):
             with self.subTest(relative=relative):
                 header = self.builder.work_dir / "KernelSU" / relative
@@ -83,9 +88,10 @@ class ManagerCompatibilityTests(unittest.TestCase):
     def test_any_uapi_reaches_the_quiet_patch(self):
         requested = "a" * 40
         self.builder.config.sukisu_commit = requested
-        for uapi in (None, 1, 2, 4, 5, 6):
+        for uapi in (None, 1, 2, 4, 5, 6, 7):
             with self.subTest(uapi=uapi), \
                  patch.object(self.builder, "_chdir"), \
+                 patch.object(self.builder, "_read_ksu_version_base", return_value=30000), \
                  patch.object(self.builder, "_clone_source") as clone_source, \
                  patch.object(self.builder, "_wire_kernelsu_driver") as wire_driver, \
                  patch.object(self.builder, "_require_path"), \
@@ -128,6 +134,47 @@ class ManagerCompatibilityTests(unittest.TestCase):
             self.builder._verify_susfs_config({**valid_dict, "CONFIG_KSU": "n"})
         with self.assertRaisesRegex(RuntimeError, "SUSFS profile mismatch"):
             self.builder._verify_susfs_config({**valid_dict, "CONFIG_KSU_SUSFS_SUS_PATH": "y"})
+
+    def _write_version_mk(self, text="VERSION_BASE   := 30000\nVERSION_OFFSET := 996\n"):
+        path = self.builder.work_dir / "KernelSU/kernel/kbuild-config/version.mk"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def _write_build_log(self, *lines):
+        self.builder._build_log_path().write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+
+    def test_version_base_drift_fails_before_compilation(self):
+        with self.assertRaisesRegex(RuntimeError, "Cannot read SukiSU VERSION_BASE"):
+            self.builder._read_ksu_version_base()
+        self._write_version_mk("VERSION_OFFSET := 996\n")
+        with self.assertRaisesRegex(RuntimeError, "Cannot read SukiSU VERSION_BASE"):
+            self.builder._read_ksu_version_base()
+        self._write_version_mk()
+        self.assertEqual(self.builder._read_ksu_version_base(), 30000)
+
+    def test_compiled_ksu_version_is_recorded(self):
+        self._write_version_mk()
+        self._write_build_log("  CC      drivers/kernelsu/core/init.o",
+                              "-- SukiSU version: 35201 [v3.0.0-r1-c776d8ab@main]",
+                              "-- KERNEL_VERSION: 5.15")
+        self.assertEqual(self.builder._verify_ksu_build_version(), "35201 (v3.0.0-r1-c776d8ab@main)")
+
+    def test_fallback_ksu_version_rejected_by_managers_is_fatal(self):
+        # Upstream silently uses VERSION_BASE when its forge lookup fails.
+        self._write_version_mk()
+        for version in ("30000", "29999"):
+            with self.subTest(version=version):
+                self._write_build_log("-- SukiSU version: 35201 [v3.0.0-r1-c776d8ab@main]",
+                                      f"-- SukiSU version: {version} [v3.0.0-SukiSU-unknown@unknown]")
+                with self.assertRaisesRegex(RuntimeError, "fallback KSU_VERSION"):
+                    self.builder._verify_ksu_build_version()
+
+    def test_missing_ksu_version_line_cannot_pass_silently(self):
+        self._write_version_mk()
+        self._write_build_log("[build.sh] -- SukiSU version: 35201 [prefixed, not a kbuild line]",
+                              "-- SukiSU version: unknown [x]")
+        with self.assertRaisesRegex(RuntimeError, "no SukiSU version line"):
+            self.builder._verify_ksu_build_version()
 
 
 if __name__ == "__main__":

@@ -31,9 +31,13 @@ same SukiSU **`builtin` branch HEAD**, then pin its exact commit for that run.
 These labels do not currently select a stable release versus a development
 branch. Manager compatibility requires the kernel's actual UAPI version, not
 merely a matching channel label. The build records that UAPI in `BUILD_INFO.md`.
-The configured source is `https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git`
-(`builtin` branch), which declares kernel UAPI 6; do not assume an older
+The configured source is `https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git`
+(`builtin` branch), which declares kernel UAPI 7; do not assume an older
 manager is compatible with a new kernel without checking the recorded UAPI.
+Upstream moved this Forgejo from `git.zako.shirkneko.top:20004` on 2026-12-17;
+the GitHub mirror's `builtin` branch is stale and is not used as a fallback.
+The build also records the compiled `KSU_VERSION` and fails if upstream's
+build-time version lookup fell back to its base value, which managers reject.
 
 Successful runs upload `boot.img` and `AnyKernel3.zip`, plus a separate
 `kernel-evidence-RUN_ID-RUN_ATTEMPT` bundle. Artifact names include the run attempt

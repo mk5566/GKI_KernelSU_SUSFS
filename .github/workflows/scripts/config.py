@@ -11,7 +11,11 @@ class KSUChannel(str, Enum):
 
 
 ANDROID_FAMILY = "android13-5.15"
-KSU_REPO_CONFIG = {"repo_url": "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git",
+KSU_REPO_CONFIG = {"repo_url": "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git",
+                   # Upstream's own Forgejo. It moved from git.zako...:20004 on
+                   # 2026-12-17 (SukiSU-Nova main 8910f02); the old host now
+                   # answers 404 for every path. The GitHub mirror's `builtin`
+                   # is stale, so it is not an equivalent source.
                    # GKI integration lives on the upstream `builtin` branch, which
                    # carries the KernelSU-side SUSFS support natively. The `main`
                    # branch has no SUSFS and would need a hand-rolled shim.

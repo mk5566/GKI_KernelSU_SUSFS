@@ -21,7 +21,8 @@ from evidence import collect_evidence
 from source_lock import write_sources
 from upstream_policy import validate_upstream_status
 from integrity import sha256, atomic_json
-from build_runtime import ShellCommand, log_excerpt, validate_build_environment
+from build_runtime import (GitCommandError, ShellCommand, log_excerpt, run_git,
+                           validate_build_environment)
 from config_checks import ConfigPolicy, config_delta, unquote_kconfig_string
 
 logger = logging.getLogger(__name__)
@@ -119,6 +120,7 @@ class KernelBuilder(KernelProfile):
         self.release_suffix = ""
         self.config_checks = {}
         self.compiler_version = ""
+        self.ksu_build_version = ""
         self.build_error_excerpt = ""
         self._verified_checkouts = {}
         self._setup_env()
@@ -261,11 +263,11 @@ class KernelBuilder(KernelProfile):
 
     def _checkout_commit(self, repo: Path, commit: str, name: str):
         self._chdir(repo)
-        fetch = subprocess.run(["git", "fetch", "--depth", "1", "origin", commit],
-                               cwd=repo, env=self.env, capture_output=True, text=True)
-        if fetch.returncode != 0:
-            output = ((fetch.stderr or "") + (fetch.stdout or "")).strip()
-            raise RuntimeError(f"Failed to fetch {name} ref {commit}: {output}")
+        try:
+            run_git(["fetch", "--depth", "1", "origin", commit], cwd=repo, env=self.env,
+                    timeout=900)
+        except GitCommandError as exc:
+            raise RuntimeError(f"Failed to fetch {name} ref {commit}: {exc}") from exc
         subprocess.run(["git", "checkout", "FETCH_HEAD"], cwd=repo,
                        env=self.env, check=True)
         actual = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
@@ -337,8 +339,9 @@ class KernelBuilder(KernelProfile):
             ET.tostring(manifest, encoding="unicode") + "\n", encoding="utf-8")
         logger.info("Syncing kernel sources...")
         # One kernel, shallow, and only the projects build.sh actually needs.
+        # repo retries only transient fetch errors; revisions stay pinned above.
         self._run_cmd([self.env["REPO"], "sync", "-c", "-j4", "--no-tags", "--fail-fast",
-                       "--no-clone-bundle", *REPO_SYNC_PROJECTS], check=True)
+                       "--retry-fetches=2", "--no-clone-bundle", *REPO_SYNC_PROJECTS], check=True)
 
         self._require_path(self.work_dir / "common", "kernel common/ directory after repo sync")
         kernel_ver = self._read_kernel_version()
@@ -461,6 +464,9 @@ class KernelBuilder(KernelProfile):
         uapi = self._read_ksu_uapi_version()
         logger.info("SukiSU kernel UAPI: %s; the manager must use the same UAPI",
                     uapi if uapi is not None else "unset")
+        # Fail before the long compile if the version stamping has moved;
+        # the post-compile check needs this fallback value.
+        logger.info("SukiSU fallback VERSION_BASE: %d", self._read_ksu_version_base())
 
         # The `builtin` branch already integrates SUSFS on the KernelSU side,
         # so only production glue is applied here: the quiet log patch.
@@ -846,6 +852,7 @@ class KernelBuilder(KernelProfile):
                             "common/.config")
             self._verify_generated_config(final_config, stage="final")
             self._verify_kernel_release()
+            self.ksu_build_version = self._verify_ksu_build_version()
             dist = image_path.parent
             symvers = dist / "vmlinux.symvers"
             self._require_path(symvers, "built GKI symbol CRCs")
@@ -910,19 +917,62 @@ class KernelBuilder(KernelProfile):
 
     def _read_ksu_uapi_version(self) -> int | None:
         # Older layouts declare the version with DECLARE() in kernel/include
-        # or as a C constant in uapi/. Nova builtin currently declares UAPI 6;
-        # historical unversioned trees are reported as "unset", never spoofed.
+        # or as a C constant in uapi/. Current builtin uses a preprocessor
+        # define in uapi/ (UAPI 7 since the December UID-policy snapshots).
+        # Historical unversioned trees are reported as "unset", never spoofed.
         for relative in ("kernel/include/uapi/supercall.h", "uapi/supercall.h"):
             header = self.work_dir / "KernelSU" / relative
             if not header.is_file():
                 continue
             match = re.search(
-                r"\bKERNEL_SU_UAPI_VERSION\s*(?:,|=)\s*(\d+)\b",
-                header.read_text(encoding="utf-8"),
+                r"^\s*#\s*define\s+KERNEL_SU_UAPI_VERSION\s+(\d+)\b"
+                r"|\bKERNEL_SU_UAPI_VERSION\s*(?:,|=)\s*(\d+)\b",
+                header.read_text(encoding="utf-8"), re.M,
             )
             if match:
-                return int(match.group(1))
+                return int(match.group(1) or match.group(2))
         return None
+
+    # kernel/kbuild-config/version.mk prints this while kbuild reads the
+    # KernelSU Kbuild: "-- SukiSU version: <KSU_VERSION> [<KSU_VERSION_FULL>]".
+    _KSU_VERSION_LOG = re.compile(r"-- SukiSU version: (\d+) \[(.+)\]")
+
+    def _read_ksu_version_base(self) -> int:
+        """Upstream's fallback KSU_VERSION when its build-time lookup fails."""
+        path = self.work_dir / "KernelSU/kernel/kbuild-config/version.mk"
+        text = path.read_text(encoding="utf-8") if path.is_file() else ""
+        match = re.search(r"^VERSION_BASE\s*:=\s*(\d+)\s*$", text, re.M)
+        if not match:
+            raise RuntimeError(f"Cannot read SukiSU VERSION_BASE from {path}; "
+                               "review upstream version stamping before building")
+        return int(match[1])
+
+    def _verify_ksu_build_version(self) -> str:
+        """Reject a kernel whose KernelSU version fell back to VERSION_BASE.
+
+        Upstream computes KSU_VERSION during compilation from a live forge API
+        commit count, and silently uses VERSION_BASE when that lookup and the
+        local fallback both fail. Managers refuse such a kernel as too old, so
+        a compile that "succeeds" that way is not a usable root build.
+        """
+        base = self._read_ksu_version_base()
+        observed = set()
+        with self._build_log_path().open(encoding="utf-8", errors="replace") as stream:
+            # Bounded reads: one corrupt diagnostic line must not exhaust RAM.
+            while line := stream.readline(8192):
+                match = self._KSU_VERSION_LOG.fullmatch(line.rstrip("\r\n"))
+                if match:
+                    observed.add((int(match[1]), match[2]))
+        if not observed:
+            raise RuntimeError("Compile log has no SukiSU version line; cannot verify KSU_VERSION")
+        degraded = sorted(version for version, _ in observed if version <= base)
+        if degraded:
+            raise RuntimeError(
+                f"SukiSU compiled with fallback KSU_VERSION {degraded[0]} (VERSION_BASE {base}); "
+                "its build-time version lookup failed, so managers would reject this kernel")
+        summary = "; ".join(f"{version} ({full})" for version, full in sorted(observed))
+        logger.info("SukiSU KSU_VERSION: %s", summary)
+        return summary
 
     def _git_head(self, repo: Path) -> str:
         if not repo.exists():
@@ -982,6 +1032,7 @@ class KernelBuilder(KernelProfile):
             f"- SukiSU exact commit: `{self.config.sukisu_commit}`",
             f"- SukiSU checkout: `{self._git_head(self.work_dir / 'KernelSU')}`",
             f"- SukiSU kernel UAPI: {self._read_ksu_uapi_version()}",
+            f"- SukiSU compiled KSU_VERSION: {self.ksu_build_version or 'not verified'}",
             f"- SUSFS exact commit: `{self.config.susfs_commit}`",
             f"- LZ4KD helper source commit: `{self.config.sukisu_patch_commit}`",
             f"- AnyKernel3 exact commit: `{self.config.anykernel_commit}`",

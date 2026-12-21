@@ -148,6 +148,10 @@ class BuiltinIntegrationTests(unittest.TestCase):
                 observer, "susfs_parse_priority_app_strings")
             kconfig = (checkout / "kernel/Kconfig").read_text(encoding="utf-8")
             self.assertIn("config KSU_SUSFS_PRIORITY_UID_FILTER", kconfig)
+            # Identity inputs the builder records and verifies must still be
+            # readable; fail here rather than after a full-LTO compile.
+            self.assertIsNotNone(builder._read_ksu_uapi_version())
+            self.assertGreater(builder._read_ksu_version_base(), 0)
 
             builder.shell.cwd = str(checkout)
             builder._apply_patch_file(QUIET_PATCH)

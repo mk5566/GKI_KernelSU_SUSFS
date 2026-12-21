@@ -1,7 +1,9 @@
 """Small process and diagnostic helpers independent of kernel integration."""
 import logging
 import os
+import re
 import subprocess
+import time
 from collections import deque
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -9,6 +11,53 @@ from typing import Mapping, Sequence
 logger = logging.getLogger(__name__)
 ERROR_PATTERNS = ("error:", "Error ", "ERROR", "undefined", "FAILED", "failed",
                   "ld.lld", "No such file", "*** ")
+
+# Transport failures that a later attempt can plausibly clear. A missing
+# repository, ref or credential is permanent and must fail on first sight.
+TRANSIENT_GIT_ERROR = re.compile(
+    r"Could not resolve host|Failed to connect|Connection (?:timed out|reset|refused)"
+    r"|Operation timed out|RPC failed|early EOF|unexpected disconnect"
+    r"|remote end hung up|returned error: (?:429|5\d\d)|gnutls_handshake"
+    r"|SSL_ERROR_SYSCALL|Empty reply from server|Temporary failure in name resolution",
+    re.IGNORECASE)
+GIT_DIAGNOSTIC_CHARS = 2000
+
+
+class GitCommandError(RuntimeError):
+    """A git command failed; the message carries git's own diagnostics."""
+
+
+def run_git(args: Sequence[str], *, cwd: str | Path | None = None,
+            env: Mapping[str, str] | None = None, timeout: int = 300,
+            attempts: int = 3) -> subprocess.CompletedProcess[str]:
+    """Run a networked git command and surface git's stderr on failure.
+
+    Only transport errors are retried, with a short backoff; a permanent
+    failure (repository moved, ref missing, authentication) is reported at
+    once. No fallback source is ever substituted.
+    """
+    if attempts not in range(1, 4):
+        raise ValueError("Expected one to three attempts")
+    command = ["git", *args]
+    for attempt in range(1, attempts + 1):
+        try:
+            result = subprocess.run(command, cwd=cwd, env=env, capture_output=True,
+                                    text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            transient, detail = True, f"timed out after {timeout}s"
+        else:
+            if result.returncode == 0:
+                return result
+            output = ((result.stderr or "") + (result.stdout or "")).strip()
+            transient = bool(TRANSIENT_GIT_ERROR.search(output))
+            detail = f"exit {result.returncode}: {output[-GIT_DIAGNOSTIC_CHARS:] or 'no output'}"
+        if not transient or attempt == attempts:
+            raise GitCommandError(
+                f"git {' '.join(args)} failed after {attempt} attempt(s), {detail}")
+        logger.warning("Transient git failure (attempt %d/%d), retrying: %s",
+                       attempt, attempts, detail)
+        time.sleep(2 ** attempt)
+    raise AssertionError("unreachable")
 
 
 class ShellCommand:
