@@ -3055,7 +3055,7 @@ index 4268ac8..3842115 100644
 +	struct bbr3 *bbr3 = NULL;
 +
  	tp->lost += tcp_skb_pcount(skb);
-+	if(ca_ops && strncmp(ca_ops->name, "bbr3", 4) == 0)
++	if(ca_ops && strcmp(ca_ops->name, "bbr3") == 0)
 +	{
 +		bbr3 = *(struct bbr3 **)inet_csk_ca(sk);
 +		if (bbr3 && bbr3->skb_marked_lost)
