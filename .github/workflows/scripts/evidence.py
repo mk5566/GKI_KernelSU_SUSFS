@@ -7,17 +7,16 @@ from pathlib import Path
 
 from abi import compare_exports, read_exports
 from boot_validation import verify_boot_image
-from config import REPO_SYNC_PROJECTS
+from config import ANDROID_FAMILY
 from config_checks import ConfigPolicy, config_delta
 from integrity import sha256, atomic_json, read_json
 from patch_plan import expected_patch_records
-# Kept as public aliases for existing callers; provenance lives in one module.
-from source_lock import local_sources, write_sources, load_sources
+from source_lock import expected_checkouts, load_sources
 
 
-def collect_evidence(workspace: str | Path, config_name: str, abi_count: int) -> Path:
+def collect_evidence(workspace: str | Path, abi_count: int) -> Path:
     workspace = Path(workspace)
-    out = workspace / config_name / "out" / config_name
+    out = workspace / ANDROID_FAMILY / "out" / ANDROID_FAMILY
     files = {
         "BUILD_INFO.md": workspace / "BUILD_INFO.md",
         "BUILD_TIMINGS.json": workspace / "BUILD_TIMINGS.json",
@@ -52,18 +51,9 @@ def collect_evidence(workspace: str | Path, config_name: str, abi_count: int) ->
     if read_json(files["CONFIG_DIFF.json"]) != config_delta(files["precompile.config"], files[".config"]):
         raise RuntimeError("Configuration delta evidence is stale")
     config = load_sources(files["sources.json"])
-    if config.config_name != config_name:
-        raise RuntimeError("Evidence configuration does not match the source lock")
-    projects = {path: revision for _, path, revision in config.source_projects}
-    expected_checkouts = {f"{config_name}/{path}": projects[path] for path in REPO_SYNC_PROJECTS}
-    expected_checkouts.update({f"{config_name}/.repo/repo": config.repo_commit,
-                              f"{config_name}/KernelSU": config.sukisu_commit,
-                              "susfs4ksu": config.susfs_commit,
-                              "SukiSU_patch": config.sukisu_patch_commit,
-                              "AnyKernel3": config.anykernel_commit})
-    if read_json(files["checkouts.json"]) != expected_checkouts:
+    if read_json(files["checkouts.json"]) != expected_checkouts(config):
         raise RuntimeError("Actual source checkouts do not match resolved sources")
-    if read_json(files["PATCH_REPORT.json"]) != {"applied": expected_patch_records(config, workspace)}:
+    if read_json(files["PATCH_REPORT.json"]) != {"applied": expected_patch_records(workspace)}:
         raise RuntimeError("Applied patch order, target, or contents differ from the selected patch stack")
 
     compiled_hash = sha256(compiled)

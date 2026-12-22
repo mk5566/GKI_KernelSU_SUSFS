@@ -7,7 +7,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from config import BuildConfig, REPO_ROOT
+import sukisu
+from config import CHECKOUT_DIRS, REPO_ROOT, BuildConfig
+from defconfig import requested_settings
 from kernel_builder import KernelBuilder
 
 
@@ -71,9 +73,7 @@ class BuiltinIntegrationTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8", newline="\n")
         subprocess.run(["git", "init", "-q", str(root)], check=True)
-        builder = KernelBuilder(BuildConfig(), str(root))
-        builder.shell.cwd = str(root)
-        builder._apply_patch_file(patch)
+        KernelBuilder(BuildConfig(), str(root))._apply_patch(patch, ".")
 
     def _assert_priority_uid_call_guarded(self, text, call):
         # Mount-only leaves the option unset. Every call must sit inside the
@@ -117,24 +117,16 @@ class BuiltinIntegrationTests(unittest.TestCase):
     def test_reapplying_glue_patches_is_fatal(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            files = {"kernel/Kbuild": BUILTIN_KBUILD}
-            for relative, text in files.items():
-                path = root / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8", newline="\n")
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            builder = KernelBuilder(BuildConfig(), str(temp))
-            builder.shell.cwd = str(temp)
-            builder._apply_patch_file(QUIET_PATCH)
+            self._apply_to_tree(root, {"kernel/Kbuild": BUILTIN_KBUILD}, QUIET_PATCH)
             with self.assertRaisesRegex(RuntimeError, "Selected patch failed"):
-                builder._apply_patch_file(QUIET_PATCH)
+                KernelBuilder(BuildConfig(), temp)._apply_patch(QUIET_PATCH, ".")
 
     @unittest.skipUnless(os.environ.get("SUKISU_TEST_SOURCE"),
                          "set SUKISU_TEST_SOURCE to check the complete upstream source")
     def test_glue_patches_apply_to_upstream_builtin_checkout(self):
         with tempfile.TemporaryDirectory() as temp:
             builder = KernelBuilder(BuildConfig(), temp)
-            checkout = builder.work_dir / "KernelSU"
+            checkout = builder.checkout_dir("sukisu")
             # Clone HEAD so an existing source's working changes cannot mask
             # incompatibilities. No network access to mutate that source.
             subprocess.run(["git", "clone", "--shared", "--quiet",
@@ -148,20 +140,18 @@ class BuiltinIntegrationTests(unittest.TestCase):
                 observer, "susfs_parse_priority_app_strings")
             kconfig = (checkout / "kernel/Kconfig").read_text(encoding="utf-8")
             self.assertIn("config KSU_SUSFS_PRIORITY_UID_FILTER", kconfig)
+            requested_settings("", kconfig)
             # Identity inputs the builder records and verifies must still be
             # readable; fail here rather than after a full-LTO compile.
-            self.assertIsNotNone(builder._read_ksu_uapi_version())
-            self.assertGreater(builder._read_ksu_version_base(), 0)
+            self.assertIsNotNone(sukisu.read_uapi_version(checkout))
+            self.assertGreater(sukisu.read_version_base(checkout), 0)
 
-            builder.shell.cwd = str(checkout)
-            builder._apply_patch_file(QUIET_PATCH)
+            builder._apply_patch(QUIET_PATCH, CHECKOUT_DIRS["sukisu"])
             kbuild = (checkout / "kernel/Kbuild").read_text(encoding="utf-8")
             self.assertEqual(kbuild.count(QUIET_FLAG), 1)
             self.assertNotIn("quiet.h", (checkout / "kernel/Makefile").read_text(encoding="utf-8"))
-            self.assertEqual(builder.applied_integration_patches,
-                             [QUIET_PATCH.name])
             with self.assertRaisesRegex(RuntimeError, "Selected patch failed"):
-                builder._apply_patch_file(QUIET_PATCH)
+                builder._apply_patch(QUIET_PATCH, CHECKOUT_DIRS["sukisu"])
 
 
 if __name__ == "__main__":

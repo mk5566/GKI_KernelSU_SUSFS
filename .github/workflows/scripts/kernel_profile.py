@@ -9,10 +9,12 @@ class KernelProfile:
         "CONFIG_HAVE_SYSCALL_TRACEPOINTS": "y",
         "CONFIG_KSU_DEBUG": "n",
         # Mount-only SUSFS on the upstream `builtin` branch, which carries the
-        # KernelSU-side integration natively. Only mount hiding is enabled;
-        # every other declared SUSFS sub-option is forced off in
-        # configure_kernel (see the declared-symbol scan below).
+        # KernelSU-side integration natively. Upstream documents the inline
+        # hooks as the only supported hook backend with SUSFS, so that option
+        # stays on. Every other declared SUSFS option is forced off by
+        # defconfig.requested_settings.
         "CONFIG_KSU_SUSFS": "y",
+        "CONFIG_KSU_SUSFS_INLINE_HOOK": "y",
         "CONFIG_KSU_SUSFS_SUS_MOUNT": "y",
         "CONFIG_KPM": "n",
         "CONFIG_TMPFS_XATTR": "y",
@@ -21,7 +23,7 @@ class KernelProfile:
         "CONFIG_IP6_NF_TARGET_HL": "y",
         "CONFIG_IP6_NF_MATCH_HL": "y",
         "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE": "y",
-        "CONFIG_CC_OPTIMIZE_FOR_SIZE": None,
+        "CONFIG_CC_OPTIMIZE_FOR_SIZE": "n",
         # Preserve certified DWARF/BTF defaults: BTF module metadata changes
         # struct module and its transitive vendor symbol CRCs. It is not logging.
     }
@@ -39,6 +41,30 @@ class KernelProfile:
         "CONFIG_DEFAULT_TCP_CONG": '"bbr3"',
         "CONFIG_NET_SCH_FQ": "y",
     }
+    # Reno stays in the core stack; this phone uses none of the others.
+    DISABLED_TCP_CONG = ("BIC", "HTCP", "WESTWOOD", "VEGAS", "VENO", "HYBLA",
+                         "ILLINOIS", "DCTCP", "CDG", "NV", "CUBIC")
+
+    ZRAM_CONFIG = {
+        "CONFIG_ZRAM": "y",
+        "CONFIG_ZSMALLOC": "y",
+        "CONFIG_CRYPTO_LZ4": "y",
+        "CONFIG_MODVERSIONS": "y",
+        "CONFIG_CFI_CLANG": "y",
+        "CONFIG_LTO_CLANG_FULL": "y",
+        "CONFIG_CRYPTO_LZ4KD": "y",
+        "CONFIG_LZ4_COMPRESS": "y",
+        "CONFIG_LZ4_DECOMPRESS": "y",
+        "CONFIG_LZ4KD_COMPRESS": "y",
+        "CONFIG_LZ4KD_DECOMPRESS": "y",
+        "CONFIG_ZRAM_WRITEBACK": "y",
+        "CONFIG_ZRAM_DEF_COMP_LZ4": "y",
+        "CONFIG_ZRAM_DEF_COMP_LZ4KD": "n",
+        "CONFIG_MODULE_SIG_FORCE": "n",
+    }
+    # Not offered to ZRAM. Requested off but not asserted in the final config:
+    # another option, such as a filesystem, may legitimately select one.
+    UNUSED_COMPRESSORS = ("LZO", "LZ4HC", "LZ4K", "ZSTD", "DEFLATE", "842")
 
     # android13-5.15 already builds MGLRU, lazy RCU, menu, and TEO. It has
     # no cpuidle default-governor choice, and menu is rated above TEO, so
@@ -66,20 +92,21 @@ class KernelProfile:
     CMDLINE_TOKENS = (
         "cpuidle.governor=teo",
     )
-    # Human-readable names for the settings this profile is about. The final
-    # .config check is the authoritative assertion; this only makes the log
-    # readable, so it must not become a second place that names a symbol.
+    # Human-readable names for BUILD_INFO.md, whose values come from the
+    # verified .config.
     CONFIG_SUMMARY_LABELS = {
         "CONFIG_KSU": "KernelSU",
         "CONFIG_KSU_SUSFS": "SUSFS",
+        "CONFIG_KSU_SUSFS_INLINE_HOOK": "SUSFS inline hooks",
         "CONFIG_KSU_SUSFS_SUS_MOUNT": "SUSFS mount hiding",
-        "CONFIG_KSU_SUSFS_TRY_UMOUNT": "SUSFS try_umount",
-        "CONFIG_KSU_SUSFS_SUS_SU": "SUSFS sus_su",
+        "CONFIG_KPM": "KPM",
         "CONFIG_TCP_CONG_BBR3": "BBRv3",
         "CONFIG_TCP_CONG_BBR": "BBRv1",
         "CONFIG_DEFAULT_TCP_CONG": "Default TCP cong",
+        "CONFIG_NET_SCH_FQ": "FQ qdisc",
         "CONFIG_ZRAM": "ZRAM",
-        "CONFIG_ZRAM_DEF_COMP_LZ4": "ZRAM lz4 default",
+        "CONFIG_ZRAM_DEF_COMP": "ZRAM default compressor",
+        "CONFIG_CRYPTO_LZ4KD": "LZ4KD",
         "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE": "Optimize for performance",
         "CONFIG_DEBUG_INFO_BTF": "GKI BTF metadata",
         "CONFIG_LRU_GEN_ENABLED": "Multi-gen LRU",

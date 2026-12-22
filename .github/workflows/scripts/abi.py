@@ -1,7 +1,9 @@
 """Verify the built kernel against the selected certified GKI symbol CRCs."""
 import re
 from dataclasses import dataclass
-import urllib.request
+from pathlib import Path
+
+from upstream_policy import fetch_bytes
 
 
 def artifact_url(build_id, name):
@@ -50,40 +52,35 @@ def read_exports(text: str) -> dict[str, Export]:
 
 
 
-def read_symvers(text: str) -> dict[str, str]:
-    """Compatibility API for callers that need just CRCs, not export policy."""
-    return {symbol: entry.crc for symbol, entry in read_exports(text).items()}
-
-
 def compare_exports(reference: dict[str, Export], built: dict[str, Export]) -> int:
-    matched = compare_symvers({key: entry.crc for key, entry in reference.items()},
-                              {key: entry.crc for key, entry in built.items()})
-    problems = [f"{key}: export type/namespace {(built[key].export_type, built[key].namespace)!r} "
-                f"!= certified {(entry.export_type, entry.namespace)!r}"
-                for key, entry in reference.items()
-                if (built[key].export_type, built[key].namespace) != (entry.export_type, entry.namespace)]
-    if problems:
-        raise RuntimeError(f"GKI export metadata mismatch ({len(problems)} symbols):\n" + "\n".join(problems[:40]))
-    return matched
-
-
-def compare_symvers(reference, built):
     """Additional built-in exports are permitted; frozen exports must match."""
     if not reference:
         raise RuntimeError("Empty GKI symbol version table")
     problems = []
-    for symbol, crc in reference.items():
+    for symbol, entry in reference.items():
         if symbol not in built:
             problems.append(f"{symbol}: missing frozen export")
-        elif int(built[symbol], 16) != int(crc, 16):
-            problems.append(f"{symbol}: CRC {built[symbol]} != GKI {crc}")
+        elif built[symbol].crc != entry.crc:
+            problems.append(f"{symbol}: CRC {built[symbol].crc} != GKI {entry.crc}")
     if problems:
         raise RuntimeError(f"GKI ABI mismatch ({len(problems)} symbols):\n" + "\n".join(problems[:40]))
+    problems = [f"{symbol}: export type/namespace {(built[symbol].export_type, built[symbol].namespace)!r} "
+                f"!= certified {(entry.export_type, entry.namespace)!r}"
+                for symbol, entry in reference.items()
+                if (built[symbol].export_type, built[symbol].namespace) != (entry.export_type, entry.namespace)]
+    if problems:
+        raise RuntimeError(f"GKI export metadata mismatch ({len(problems)} symbols):\n" + "\n".join(problems[:40]))
     return len(reference)
 
 
-def verify_gki_abi(build_id, built_path, reference_path):
-    with urllib.request.urlopen(artifact_url(build_id, "vmlinux.symvers"), timeout=60) as response:
-        reference = response.read().decode("utf-8")
-    reference_path.write_text(reference, encoding="utf-8")
-    return compare_exports(read_exports(reference), read_exports(built_path.read_text(encoding="utf-8")))
+def download_gki_reference(build_id: str, path: Path) -> int:
+    """Save the certified build's own export table; never another build's."""
+    text = fetch_bytes(artifact_url(build_id, "vmlinux.symvers")).decode("utf-8")
+    count = len(read_exports(text))
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return count
+
+
+def verify_gki_abi(built: Path, reference: Path) -> int:
+    return compare_exports(read_exports(reference.read_text(encoding="utf-8")),
+                           read_exports(built.read_text(encoding="utf-8")))

@@ -1,6 +1,4 @@
 """The full upstream SUSFS filesystem patch plus mount-only glue applies atomically."""
-import contextlib
-import os
 import subprocess
 import sys
 import tempfile
@@ -10,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config import BuildConfig
 from kernel_builder import KernelBuilder
+from patch_plan import integration_sequence
 
 
 PATCH_NAME = "50_add_susfs_in_gki-android13-5.15.patch"
@@ -80,15 +79,6 @@ SUSFS_C_EXCERPT = (
 )
 
 
-@contextlib.contextmanager
-def restored_cwd():
-    previous = Path.cwd()
-    try:
-        yield
-    finally:
-        os.chdir(previous)
-
-
 def make_susfs_source(root: Path) -> None:
     fs = root / "susfs4ksu/kernel_patches/fs"
     include = root / "susfs4ksu/kernel_patches/include/linux"
@@ -105,6 +95,16 @@ def make_susfs_source(root: Path) -> None:
         " obj-y += main.o\n"
         "+obj-y += susfs.o\n",
         encoding="utf-8", newline="\n")
+    for name in ("include/linux/lz4kd.h", "lib/lz4kd/lz4kd.c", "crypto/lz4kd.c"):
+        path = root / "SukiSU_patch/other/zram/lz4k" / name
+        path.parent.mkdir(parents=True)
+        path.write_text("/* fixture */\n", encoding="utf-8")
+
+
+def apply_susfs(builder) -> None:
+    """The SUSFS part of the production sequence, in production order."""
+    for path, target in integration_sequence(builder.workspace)[1:4]:
+        builder._apply_patch(path, target)
 
 
 def make_common(root: Path) -> Path:
@@ -119,13 +119,14 @@ def make_common(root: Path) -> Path:
 
 class SusfsPatchTests(unittest.TestCase):
     def test_full_patch_applies_and_sources_are_copied(self):
-        with tempfile.TemporaryDirectory() as temp, restored_cwd():
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             make_susfs_source(root)
             common = make_common(root)
             builder = KernelBuilder(BuildConfig(), str(root))
-            builder.apply_susfs_patches()
-            self.assertEqual(builder.applied_integration_patches,
+            builder.copy_sources()
+            apply_susfs(builder)
+            self.assertEqual([Path(record["path"]).name for record in builder.patch_records],
                              [PATCH_NAME, LOG_PATCH, FS_GUARD])
             self.assertTrue((common / "fs/susfs.c").is_file())
             self.assertTrue((common / "include/linux/susfs.h").is_file())
@@ -136,19 +137,31 @@ class SusfsPatchTests(unittest.TestCase):
             self.assertIn("#define SUSFS_LOGE_RL(fmt, ...)", susfs_c)
             self.assertEqual(susfs_c.count("__maybe_unused susfs_"), 2)
 
-    def test_missing_patch_is_fatal(self):
-        with tempfile.TemporaryDirectory() as temp, restored_cwd():
+    def test_missing_patch_or_source_is_fatal(self):
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             builder = KernelBuilder(BuildConfig(), str(root))
-            (root / "android13-5.15/common/fs").mkdir(parents=True)
-            with self.assertRaisesRegex(RuntimeError, "SUSFS patch not found"):
-                builder.apply_susfs_patches()
-            self.assertEqual(builder.applied_integration_patches, [])
+            make_common(root)
+            with self.assertRaisesRegex(RuntimeError, "Required source not found"):
+                builder.copy_sources()
+            with self.assertRaisesRegex(RuntimeError, "Selected patch missing"):
+                apply_susfs(builder)
+            self.assertEqual(builder.patch_records, [])
+
+    def test_copied_sources_never_replace_a_file_gki_already_has(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            make_susfs_source(root)
+            existing = make_common(root) / "include/linux/lz4kd.h"
+            existing.write_text("/* now in GKI */\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "GKI now provides"):
+                KernelBuilder(BuildConfig(), str(root)).copy_sources()
+            self.assertEqual(existing.read_text(encoding="utf-8"), "/* now in GKI */\n")
 
     def test_changed_helper_signature_fails_the_glue_patch_closed(self):
         # Upstream renames a helper: the glue context no longer matches, so
         # the run stops here instead of compiling with a hidden mismatch.
-        with tempfile.TemporaryDirectory() as temp, restored_cwd():
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             make_susfs_source(root)
             renamed = ((root / "susfs4ksu/kernel_patches/fs/susfs.c")
@@ -159,26 +172,27 @@ class SusfsPatchTests(unittest.TestCase):
                 renamed, encoding="utf-8", newline="\n")
             common = make_common(root)
             builder = KernelBuilder(BuildConfig(), str(root))
+            builder.copy_sources()
             with self.assertRaisesRegex(RuntimeError, "Selected patch failed"):
-                builder.apply_susfs_patches()
+                apply_susfs(builder)
             # The glue file itself is untouched; the failed hunk changed nothing.
             copied = (common / "fs/susfs.c").read_text(encoding="utf-8")
             self.assertNotIn("__maybe_unused", copied)
             self.assertIn("susfs_switch_to_ksu_domain_v2", copied)
 
     def test_conflicting_patch_fails_closed_without_partial_state(self):
-        with tempfile.TemporaryDirectory() as temp, restored_cwd():
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             make_susfs_source(root)
             common = make_common(root)
             builder = KernelBuilder(BuildConfig(), str(root))
-            builder.apply_susfs_patches()
+            builder.copy_sources()
+            apply_susfs(builder)
             before = (common / "fs/Makefile").read_text(encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Selected patch failed"):
-                builder.apply_susfs_patches()
+                apply_susfs(builder)
             self.assertEqual((common / "fs/Makefile").read_text(encoding="utf-8"), before)
-            self.assertEqual(builder.applied_integration_patches,
-                             [PATCH_NAME, LOG_PATCH, FS_GUARD])
+            self.assertEqual(len(builder.patch_records), 3)
 
 
 if __name__ == "__main__":

@@ -33,9 +33,14 @@ test "$BUILD_CONFIG" = common/build.config.gki.aarch64
 test "$INSTALL_MOD_STRIP" = 1
 KERNEL_DIR=common
 OUT_DIR="$PWD/out/android13-5.15/common"
-TOOL_ARGS=(LLVM=1 LLVM_IAS=1 "HOSTCFLAGS=-O2 -pipe")
+tool_args=(LLVM=1 DEPMOD=depmod "DTC=$PWD/dtc")
+if [ -n "$GKI_TEST_ARRAY_TOOL_ARGS" ]; then
+    TOOL_ARGS=("${tool_args[@]}")
+else
+    # As in the certified _setup_env.sh: one exported string, not an array.
+    export TOOL_ARGS="${tool_args[@]}"
+fi
 source "$BUILD_CONFIG"
-source "$GKI_BUILD_CONFIG_FRAGMENT"
 make() {
     test "$1" = LLVM=1 || test "$1" = -C
     if [[ "$*" == *gki_defconfig* ]]; then
@@ -51,15 +56,20 @@ make() {
         return 9
     fi
 }
-make "${TOOL_ARGS[@]}" gki_defconfig
+make ${TOOL_ARGS[@]} gki_defconfig
 eval ${POST_DEFCONFIG_CMDS}
 touch compiled
 """
 
-    def test_preflight_preserves_every_certified_tool_argument(self):
-        self.builder.generate_and_verify_config()
-        args = (self.builder.work_dir / "olddefconfig.args").read_text().splitlines()
-        self.assertEqual(args[-4:], ["LLVM=1", "LLVM_IAS=1", "HOSTCFLAGS=-O2 -pipe", "olddefconfig"])
+    def test_preflight_passes_each_certified_tool_argument_separately(self):
+        for array in ("", "1"):
+            with self.subTest(array=array):
+                self.builder.env["GKI_TEST_ARRAY_TOOL_ARGS"] = array
+                self.builder.generate_and_verify_config()
+                args = (self.builder.work_dir / "olddefconfig.args").read_text().splitlines()
+                self.assertEqual(args[-4:-2], ["LLVM=1", "DEPMOD=depmod"])
+                self.assertRegex(args[-2], r"^DTC=\S+/dtc$")
+                self.assertEqual(args[-1], "olddefconfig")
         self.assertTrue((self.builder.workspace / "preflight.log").is_file())
         self.assertFalse((self.builder.work_dir / "compiled").exists())
 
@@ -71,7 +81,8 @@ touch compiled
         paths = {
             "build/build.sh": self.BUILD_SH,
             "common/build.config.gki.aarch64":
-                'PATH="$PWD/build/kernel/build-tools/path/linux-x86:$PATH"\n',
+                'PATH="$PWD/build/kernel/build-tools/path/linux-x86:$PATH"\n'
+                "source ${GKI_BUILD_CONFIG_FRAGMENT}\n",
             "build/kernel/build-tools/path/linux-x86/pahole": "#!/bin/bash\necho v1.24\n",
             "host/pahole": "#!/bin/bash\necho v1.18\n",
             "config.fixture": build_modes.RuntimeConfigTests()._valid_config(),
@@ -83,8 +94,7 @@ touch compiled
             path.chmod(0o755)
         self.builder.env["PATH"] = str(root / "host") + os.pathsep + os.environ["PATH"]
         self.builder.configure_build_fragment()
-        self.fragment = Path(self.builder.env["GKI_BUILD_CONFIG_FRAGMENT"])
-        self.original_fragment = self.fragment.read_bytes()
+        self.original_fragment = self.builder.fragment.read_bytes()
         self.original_env = self.builder.env.copy()
         popen = subprocess.Popen
 
@@ -112,19 +122,23 @@ touch compiled
         self.assertEqual(self.builder.config_checks["precompile"]["actual"]
                          ["CONFIG_DEBUG_INFO_BTF_MODULES"], "y")
         self.assertFalse((self.builder.work_dir / "compiled").exists())
-        self.assertEqual(self.fragment.read_bytes(), self.original_fragment)
+        self.assertEqual(self.builder.fragment.read_bytes(), self.original_fragment)
         self.assertEqual(self.builder.env, self.original_env)
         # The exit hook is local to preflight; the next build must compile.
-        self.assertEqual(self.builder._run_kernel_build().returncode, 0)
+        self.builder._run_build_sh(self.builder.fragment, self.builder.build_log)
         self.assertTrue((self.builder.work_dir / "compiled").is_file())
 
     def test_failed_olddefconfig_cannot_validate_stale_config_or_compile(self):
         self.builder.env["GKI_TEST_OLDDEFCONFIG_STATUS"] = "23"
-        with self.assertRaises(subprocess.CalledProcessError) as failure:
+        with self.assertRaisesRegex(RuntimeError, "build.sh exit 23, see preflight.log"):
             self.builder.generate_and_verify_config()
-        self.assertEqual(failure.exception.returncode, 23)
         self.assertEqual(self.builder.config_checks, {})
         self.assertFalse((self.builder.work_dir / "compiled").exists())
+
+    def test_build_config_that_ignores_the_fragment_is_fatal(self):
+        (self.builder.work_dir / "common/build.config.gki.aarch64").write_text("ARCH=arm64\n")
+        with self.assertRaisesRegex(RuntimeError, "no longer sources"):
+            self.builder.configure_build_fragment()
 
     def test_incapable_host_pahole_still_fails_the_required_btf_check(self):
         (self.builder.work_dir / "build/kernel/build-tools/path/linux-x86/pahole").unlink()

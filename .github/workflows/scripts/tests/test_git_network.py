@@ -63,23 +63,22 @@ class RunGitTests(unittest.TestCase):
     def test_resolution_failure_names_the_cause(self):
         with patch("build_runtime.subprocess.run", return_value=completed(128, stderr=MOVED)):
             with self.assertRaisesRegex(RuntimeError, "not found"):
-                target.resolve_sukisu("stable")
+                target.resolve_branch(KSU_REPO_CONFIG)
 
     def test_git_resolution_disables_interactive_prompts(self):
         with patch("build_runtime.subprocess.run",
                    return_value=completed(0, stdout="a" * 40 + "\trefs/heads/builtin\n")) as run:
-            self.assertEqual(target.resolve_sukisu("stable"), ("", "a" * 40))
+            self.assertEqual(target.resolve_branch(KSU_REPO_CONFIG), "a" * 40)
         self.assertEqual(run.call_args.args[0],
                          ["git", "ls-remote", "--heads", KSU_REPO_CONFIG["repo_url"], "refs/heads/builtin"])
         self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
 
     def test_helper_checkout_fetch_failure_keeps_git_diagnostics(self):
         with tempfile.TemporaryDirectory() as root:
-            builder = KernelBuilder(BuildConfig(), root)
-            with patch.object(builder, "_chdir"), \
-                 patch("build_runtime.subprocess.run", return_value=completed(128, stderr=MOVED)):
-                with self.assertRaisesRegex(RuntimeError, "Failed to fetch SukiSU ref .*not found"):
-                    builder._checkout_commit(Path(root), "a" * 40, "SukiSU")
+            builder = KernelBuilder(BuildConfig(sukisu_commit="a" * 40), root)
+            with patch("kernel_builder.run_git", side_effect=GitCommandError(MOVED)):
+                with self.assertRaisesRegex(RuntimeError, "Failed to fetch KernelSU ref a{40}: .*not found"):
+                    builder._checkout_source("sukisu")
 
     def test_supported_source_is_not_the_retired_forge(self):
         self.assertNotIn("git.zako.shirkneko.top", KSU_REPO_CONFIG["repo_url"])

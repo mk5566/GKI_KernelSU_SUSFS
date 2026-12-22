@@ -1,18 +1,21 @@
-import io
+import base64
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build import main
-from config import BBR_REVISION, LZ4_RELEASE, BuildConfig, REPO_SYNC_PROJECTS
+from config import (ANYKERNEL_CONFIG, BRANCH_SOURCES, REPO_SYNC_PROJECTS, SUKISU_PATCH_REPO_CONFIG,
+                    SUSFS_REPO_CONFIG, BuildConfig)
 from kernel_builder import KernelBuilder
-from target import (GKITarget, check_reviewed_upstreams, resolve_anykernel,
-                    resolve_susfs, resolve_sukisu_patch)
+from source_lock import expected_checkouts
+from target import GKITarget, check_reviewed_upstreams, resolve_branch
+from test_hardening import valid_build_config
 
 
 class DependencyTests(unittest.TestCase):
@@ -20,11 +23,8 @@ class DependencyTests(unittest.TestCase):
         config = BuildConfig(sukisu_commit="a" * 40)
         with patch("build.load_sources", return_value=config) as load, \
              patch("build.resolve_gki", side_effect=AssertionError("must not resolve GKI")), \
-             patch("build.resolve_sukisu", side_effect=AssertionError("must not resolve SukiSU")), \
              patch("build.check_reviewed_upstreams", side_effect=AssertionError("must not recheck ports")), \
-             patch("build.resolve_susfs", side_effect=AssertionError("must not resolve helpers")), \
-             patch("build.resolve_anykernel", side_effect=AssertionError("must not resolve helpers")), \
-             patch("build.resolve_branch", side_effect=AssertionError("must not resolve tools")), \
+             patch("build.resolve_branch", side_effect=AssertionError("must not resolve branches")), \
              patch("build.logging.basicConfig"), patch("build.KernelBuilder") as builder:
             builder.return_value.build.return_value.success = True
             self.assertEqual(main(["--sources", "sources.json"]), 0)
@@ -33,213 +33,101 @@ class DependencyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Do not override"):
                 main(["--sources", "sources.json", "--susfs-commit", "b" * 40])
 
-    def test_actual_tool_or_helper_checkout_mismatch_is_fatal(self):
-        config = BuildConfig(gki_commit="a" * 40, sukisu_commit="b" * 40, susfs_commit="c" * 40,
-                             sukisu_patch_commit="d" * 40, anykernel_commit="e" * 40, repo_commit="f" * 40,
-                             source_projects=tuple((path, path, "a" * 40) for path in REPO_SYNC_PROJECTS))
+    def test_every_source_tree_is_queried_and_any_moved_tree_is_fatal(self):
+        config = valid_build_config()
+        expected = expected_checkouts(config)
+        self.assertEqual(len(expected), len(REPO_SYNC_PROJECTS) + len(BRANCH_SOURCES))
         with tempfile.TemporaryDirectory() as temp:
             builder = KernelBuilder(config, temp)
-            for failing_directory in ("tools/mkbootimg", ".repo/repo", "SukiSU_patch"):
+
+            def heads(moved=None):
                 def head(command, **kwargs):
-                    directory = command[2].replace("\\", "/")
-                    if directory.endswith(failing_directory):
-                        value = "0" * 40
-                    elif directory.endswith("/.repo/repo"):
-                        value = config.repo_commit
-                    elif directory.endswith("/KernelSU"):
-                        value = config.sukisu_commit
-                    else:
-                        value = {"susfs4ksu": config.susfs_commit, "SukiSU_patch": config.sukisu_patch_commit,
-                                 "AnyKernel3": config.anykernel_commit}.get(directory.rsplit("/", 1)[-1], "a" * 40)
-                    return subprocess.CompletedProcess(command, 0, stdout=value)
-                with self.subTest(directory=failing_directory), patch("kernel_builder.subprocess.run", side_effect=head):
+                    tree = Path(command[2]).relative_to(builder.workspace).as_posix()
+                    return subprocess.CompletedProcess(
+                        command, 0, stdout="0" * 40 if tree == moved else expected[tree])
+                return head
+
+            for moved in expected:
+                with self.subTest(moved=moved), \
+                     patch("kernel_builder.subprocess.run", side_effect=heads(moved)):
                     with self.assertRaisesRegex(RuntimeError, "Source checkout mismatch"):
                         builder.verify_checkouts()
-
-    def test_verify_checkouts_reuses_cached_verified_checkouts(self):
-        projects = (("common", "common", "1" * 40),
-                    ("build/kernel", "build/kernel", "2" * 40),
-                    ("kernel/configs", "kernel/configs", "3" * 40),
-                    ("prebuilts/clang/host/linux-x86", "prebuilts/clang/host/linux-x86", "4" * 40),
-                    ("prebuilts/build-tools", "prebuilts/build-tools", "5" * 40),
-                    ("prebuilts/kernel-build-tools", "prebuilts/kernel-build-tools", "6" * 40),
-                    ("prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8", "prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8", "7" * 40),
-                    ("prebuilts/ndk-r23", "prebuilts/ndk-r23", "8" * 40),
-                    ("tools/mkbootimg", "tools/mkbootimg", "9" * 40))
-        config = BuildConfig(gki_commit="1" * 40, manifest_commit="a" * 40, sukisu_commit="b" * 40,
-                             susfs_commit="c" * 40, sukisu_patch_commit="d" * 40, anykernel_commit="e" * 40,
-                             repo_commit="f" * 40, gki_tag="android13-5.15-2026-10_r1",
-                             manifest_branch="common-android13-5.15-2026-10", kernel_version="5.15.200",
-                             official_build_id="12345", source_projects=projects)
-        with tempfile.TemporaryDirectory() as temp:
-            builder = KernelBuilder(config, temp)
-            builder._verified_checkouts[builder.work_dir / "KernelSU"] = config.sukisu_commit
-            builder._verified_checkouts[builder.susfs_dir] = config.susfs_commit
-            builder._verified_checkouts[builder.sukisu_patch_dir] = config.sukisu_patch_commit
-            builder._verified_checkouts[builder.anykernel_dir] = config.anykernel_commit
-            for _, path, rev in projects:
-                builder._verified_checkouts[builder.work_dir / path] = rev
-            builder._verified_checkouts[builder.work_dir / ".repo/repo"] = config.repo_commit
-            with patch("kernel_builder.subprocess.run") as run:
-                actual = builder.verify_checkouts()
-                run.assert_not_called()
-                self.assertEqual(len(actual), len(projects) + 5)
-
-    def test_final_audit_never_reuses_a_cached_checkout_revision(self):
-        projects = (("common", "common", "1" * 40),
-                    ("build/kernel", "build/kernel", "2" * 40),
-                    ("kernel/configs", "kernel/configs", "3" * 40),
-                    ("prebuilts/clang/host/linux-x86", "prebuilts/clang/host/linux-x86", "4" * 40),
-                    ("prebuilts/build-tools", "prebuilts/build-tools", "5" * 40),
-                    ("prebuilts/kernel-build-tools", "prebuilts/kernel-build-tools", "6" * 40),
-                    ("prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8", "prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8", "7" * 40),
-                    ("prebuilts/ndk-r23", "prebuilts/ndk-r23", "8" * 40),
-                    ("tools/mkbootimg", "tools/mkbootimg", "9" * 40))
-        config = BuildConfig(gki_commit="1" * 40, manifest_commit="a" * 40, sukisu_commit="b" * 40,
-                             susfs_commit="c" * 40, sukisu_patch_commit="d" * 40,
-                             anykernel_commit="e" * 40, repo_commit="f" * 40,
-                             gki_tag="android13-5.15-2026-10_r1",
-                             manifest_branch="common-android13-5.15-2026-10",
-                             kernel_version="5.15.200", official_build_id="12345",
-                             source_projects=projects)
-        # One live query per required tree: the sync projects, repo and helpers.
-        trees = len(projects) + 5
-
-        def heads(**changed):
-            def head(command, **kwargs):
-                directory = command[2].replace("\\", "/")
-                mutated = changed.get(directory.rsplit("/", 1)[-1])
-                if mutated is None:
-                    for _, path, revision in reversed(projects):
-                        if directory.endswith(path):
-                            mutated = revision
-                            break
-                if mutated is None and directory.endswith("/.repo/repo"):
-                    mutated = config.repo_commit
-                elif mutated is None and directory.endswith("/KernelSU"):
-                    mutated = config.sukisu_commit
-                elif mutated is None:
-                    mutated = {"susfs4ksu": config.susfs_commit,
-                               "SukiSU_patch": config.sukisu_patch_commit,
-                               "AnyKernel3": config.anykernel_commit}.get(
-                                   directory.rsplit("/", 1)[-1])
-                return subprocess.CompletedProcess(command, 0,
-                                                   stdout=mutated if mutated else "0" * 40)
-            return head
-
-        with tempfile.TemporaryDirectory() as temp:
-            def prepared():
-                builder = KernelBuilder(config, temp)
-                for _, path, revision in projects:
-                    builder._verified_checkouts[builder.work_dir / path] = revision
-                builder._verified_checkouts.update({
-                    builder.work_dir / ".repo/repo": config.repo_commit,
-                    builder.work_dir / "KernelSU": config.sukisu_commit,
-                    builder.susfs_dir: config.susfs_commit,
-                    builder.sukisu_patch_dir: config.sukisu_patch_commit,
-                    builder.anykernel_dir: config.anykernel_commit,
-                })
-                return builder
-
-            # A tree moved after the checkout pass must fail the final audit.
-            for moved in ("common", "KernelSU", "SukiSU_patch", "repo"):
-                with self.subTest(moved=moved), patch("kernel_builder.subprocess.run",
-                                                       side_effect=heads(**{moved: "0" * 40})):
-                    with self.assertRaisesRegex(RuntimeError, "Source checkout mismatch"):
-                        prepared().verify_checkouts(reuse_verified=False)
-
-            # A clean final audit still queries every tree, cached record or not.
+                self.assertFalse((builder.workspace / "checkouts.json").exists())
             with patch("kernel_builder.subprocess.run", side_effect=heads()) as run:
-                actual = prepared().verify_checkouts(reuse_verified=False)
-                self.assertGreaterEqual(run.call_count, trees)
-                self.assertEqual(len(actual), trees)
+                builder.verify_checkouts()
+            self.assertEqual(run.call_count, len(expected))
+            self.assertEqual(json.loads((builder.workspace / "checkouts.json").read_text()), expected)
 
-            # The earlier audit after sync may still reuse the resolved record.
-            with patch("kernel_builder.subprocess.run") as run:
-                prepared().verify_checkouts()
-                run.assert_not_called()
-
-    def test_repo_launcher_comes_from_the_recorded_commit_even_with_a_cached_launcher(self):
-        import base64
-        config = BuildConfig(repo_commit="f" * 40)
+    def test_kernel_sync_uses_the_recorded_launcher_manifest_and_revisions(self):
+        config = valid_build_config()
         with tempfile.TemporaryDirectory() as temp:
             builder = KernelBuilder(config, temp)
-            launcher = Path(temp) / "git-repo/repo"
-            launcher.parent.mkdir()
-            launcher.write_bytes(b"stale launcher")
-            with patch("urllib.request.urlopen", return_value=io.BytesIO(base64.b64encode(b"new launcher"))) as download:
-                builder.setup_repo_tool()
+            with patch("kernel_builder.fetch_bytes", return_value=base64.b64encode(b"launcher")) as download, \
+                 patch("kernel_builder.subprocess.run") as run:
+                builder.sync_kernel()
             self.assertIn(config.repo_commit, download.call_args.args[0])
-            self.assertEqual(launcher.read_bytes(), b"new launcher")
+            launcher = builder.workspace / "git-repo/repo"
+            self.assertEqual(launcher.read_bytes(), b"launcher")
+            init, sync = (call.args[0] for call in run.call_args_list)
+            self.assertEqual(init[:2], [str(launcher), "init"])
+            self.assertEqual(init[init.index("-b") + 1], config.manifest_commit)
+            self.assertIn(f"--repo-rev={config.repo_commit}", init)
+            self.assertEqual(sync[-len(REPO_SYNC_PROJECTS):], list(REPO_SYNC_PROJECTS))
+            pins = ET.parse(builder.work_dir / ".repo/local_manifests/kernel-revision.xml")
+            self.assertEqual({(e.get("name"), e.get("path"), e.get("revision")) for e in pins.getroot()},
+                             set(config.source_projects))
 
     def test_helpers_resolve_only_the_supported_branches_and_fail_closed(self):
-        for resolve, branch in ((resolve_susfs, "gki-android13-5.15"),
-                                (resolve_sukisu_patch, "main"),
-                                (resolve_anykernel, "gki-2.0")):
+        for source, branch in ((SUSFS_REPO_CONFIG, "gki-android13-5.15"),
+                               (SUKISU_PATCH_REPO_CONFIG, "main"),
+                               (ANYKERNEL_CONFIG, "gki-2.0")):
             ref = f"refs/heads/{branch}"
             with self.subTest(branch=branch), patch("target._git", return_value="a" * 40 + f"\t{ref}\n") as git:
-                self.assertEqual(resolve(), "a" * 40)
+                self.assertEqual(resolve_branch(source), "a" * 40)
                 self.assertEqual(git.call_args.args[-1], ref)
             for output in ("", "bad\t" + ref, "a" * 40 + "\trefs/heads/wrong\n"):
                 with self.subTest(branch=branch, output=output), patch("target._git", return_value=output):
                     with self.assertRaisesRegex(RuntimeError, "Cannot resolve branch"):
-                        resolve()
+                        resolve_branch(source)
 
-    def test_each_build_records_the_once_resolved_helper_commits(self):
+    def test_each_build_records_the_once_resolved_commits(self):
         gki = GKITarget("certified", "a" * 40, "5.15.230", "manifest", "b" * 40)
+        latest = {repo["repo_url"]: f"{number:x}" * 40
+                  for number, repo in enumerate(BRANCH_SOURCES.values(), 1)}
         with patch("build.resolve_gki", return_value=gki), \
-             patch("build.resolve_sukisu", return_value=("", "c" * 40)), \
-             patch("build.resolve_susfs", return_value="d" * 40) as susfs, \
-             patch("build.resolve_sukisu_patch", return_value="e" * 40) as helper, \
-             patch("build.resolve_anykernel", return_value="f" * 40) as anykernel, \
-             patch("build.resolve_branch", return_value="4" * 40) as repo_tool, \
-             patch("build.logging.basicConfig"), \
+             patch("build.resolve_branch", side_effect=lambda repo: latest[repo["repo_url"]]) as resolve, \
+             patch("build.logging.basicConfig"), patch("build.make_upstream_status", return_value={}), \
              patch("build.check_reviewed_upstreams"), patch("build.KernelBuilder") as builder:
             builder.return_value.build.return_value.success = True
             self.assertEqual(main([]), 0)
             config = builder.call_args.args[0]
-            self.assertEqual((config.susfs_commit, config.sukisu_patch_commit, config.anykernel_commit),
-                             ("d" * 40, "e" * 40, "f" * 40))
-            self.assertEqual(config.repo_commit, "4" * 40)
-            repo_tool.assert_called_once()
-            for resolver in (susfs, helper, anykernel):
-                resolver.assert_called_once_with()
-            susfs.reset_mock()
-            helper.reset_mock()
-            anykernel.reset_mock()
-            self.assertEqual(main(["--susfs-commit", "1" * 40,
-                                   "--sukisu-patch-commit", "2" * 40,
-                                   "--anykernel-commit", "3" * 40]), 0)
-            for resolver in (susfs, helper, anykernel):
-                resolver.assert_not_called()
+            for name, repo in BRANCH_SOURCES.items():
+                self.assertEqual(getattr(config, f"{name}_commit"), latest[repo["repo_url"]])
+            self.assertEqual(resolve.call_count, len(BRANCH_SOURCES))
+            resolve.reset_mock()
+            self.assertEqual(main(["--susfs-commit", "a" * 40, "--sukisu-patch-commit", "b" * 40,
+                                   "--anykernel-commit", "c" * 40, "--sukisu-commit", "d" * 40]), 0)
+            # Only the repo tool has no override.
+            resolve.assert_called_once_with(BRANCH_SOURCES["repo"])
             config = builder.call_args.args[0]
-            self.assertEqual((config.susfs_commit, config.sukisu_patch_commit, config.anykernel_commit),
-                             ("1" * 40, "2" * 40, "3" * 40))
-
-    def test_warning_only_upstream_checks_are_no_longer_permitted(self):
-        with self.assertRaisesRegex(RuntimeError, "Warning-only upstream checks are disabled"):
-            check_reviewed_upstreams(strict=False)
+            self.assertEqual((config.susfs_commit, config.sukisu_patch_commit, config.anykernel_commit,
+                              config.sukisu_commit), ("a" * 40, "b" * 40, "c" * 40, "d" * 40))
 
     def test_upstream_check_failure_is_fatal(self):
         with patch("target.resolve_branch", side_effect=RuntimeError("network error")):
             with self.assertRaisesRegex(RuntimeError, "network error"):
                 check_reviewed_upstreams()
 
-    def test_default_and_legacy_flag_both_require_strict_freshness(self):
+    def test_resolution_always_requires_the_freshness_checks(self):
         with patch("build.check_reviewed_upstreams") as check, \
-             patch("build.resolve_gki"), patch("build.resolve_sukisu", return_value=("", "a" * 40)), \
-             patch("build.resolve_susfs", return_value="b" * 40), \
-             patch("build.resolve_sukisu_patch", return_value="c" * 40), \
-             patch("build.resolve_anykernel", return_value="d" * 40), \
+             patch("build.resolve_gki", return_value=GKITarget("tag", "a" * 40, "5.15.1", "branch")), \
+             patch("build.make_upstream_status", return_value={}), \
              patch("build.resolve_branch", return_value="e" * 40), \
              patch("build.logging.basicConfig"), \
              patch("build.KernelBuilder") as builder:
             builder.return_value.build.return_value.success = True
             main([])
-            check.assert_called_with(strict=True)
-            check.reset_mock()
-            main(["--strict-upstreams"])
-            check.assert_called_with(strict=True)
+            check.assert_called_once_with()
 
     def test_unavailable_latest_source_never_falls_back_or_starts_build(self):
         with patch("build.check_reviewed_upstreams", side_effect=RuntimeError("upstream unavailable")), \
@@ -249,39 +137,68 @@ class DependencyTests(unittest.TestCase):
                 main([])
             builder.assert_not_called()
 
-    def test_helper_checkout_still_requires_the_recorded_exact_commit(self):
+    def test_helper_checkout_requires_the_recorded_exact_commit(self):
+        config = valid_build_config()
         with tempfile.TemporaryDirectory() as root:
-            builder = KernelBuilder(BuildConfig(susfs_commit="a" * 40,
-                                               sukisu_patch_commit="b" * 40,
-                                               anykernel_commit="c" * 40), root)
-            with patch.object(builder, "_clone_source") as checkout:
-                builder.clone_repositories()
-                self.assertEqual([call.args[3] for call in checkout.call_args_list],
-                                 ["a" * 40, "b" * 40, "c" * 40])
-            with patch.object(builder, "_chdir"), patch("kernel_builder.subprocess.run", side_effect=[
-                subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0),
-                subprocess.CompletedProcess([], 0, stdout="d" * 40),
-            ]):
-                with self.assertRaisesRegex(RuntimeError, "checkout mismatch"):
-                    builder._checkout_commit(Path(root), "a" * 40, "SUSFS")
+            builder = KernelBuilder(config, root)
+            with patch.object(builder, "_checkout") as checkout:
+                builder.clone_helpers()
+            self.assertEqual([call.args for call in checkout.call_args_list], [
+                (builder.checkout_dir(name), BRANCH_SOURCES[name]["repo_url"], getattr(config, f"{name}_commit"))
+                for name in ("susfs", "sukisu_patch", "anykernel")])
+            with patch("kernel_builder.run_git"), patch("kernel_builder.subprocess.run", return_value=
+                       subprocess.CompletedProcess([], 0, stdout="0" * 40)):
+                with self.assertRaisesRegex(RuntimeError, "susfs4ksu checkout mismatch"):
+                    builder._checkout_source("susfs")
+
+    PHASES = ("_preflight", "download_abi_reference", "clone_helpers", "clone_kernel", "sync_kernel",
+              "check_toolchain", "add_kernelsu", "copy_sources", "apply_patches", "verify_sources",
+              "configure_kernel", "set_release_name", "configure_build_fragment", "verify_checkouts",
+              "generate_and_verify_config", "build_kernel", "verify_kernel", "package_anykernel",
+              "package_boot", "write_build_info")
+
+    def _build(self, root, mode, **failures):
+        """Run the orchestration with every phase stubbed; return result and call order."""
+        builder, order = KernelBuilder(BuildConfig(), root), []
+        for name in self.PHASES:
+            setattr(builder, name, Mock(side_effect=failures.get(
+                name, lambda *args, _name=name: order.append(_name))))
+        with patch("kernel_builder.write_sources"), patch("kernel_builder.logger"), \
+             patch("kernel_builder.collect_evidence") as evidence:
+            result = builder.build(mode)
+        return result, order, evidence
+
+    def test_modes_share_one_order_and_stop_at_their_own_stage(self):
+        integrate = ["_preflight", "download_abi_reference", "clone_helpers", "clone_kernel",
+                     "add_kernelsu", "copy_sources", "apply_patches", "verify_sources",
+                     "configure_kernel", "set_release_name", "configure_build_fragment"]
+        synced = integrate[:3] + ["sync_kernel", "check_toolchain"] + integrate[4:]
+        preflight = synced + ["verify_checkouts", "generate_and_verify_config"]
+        full = preflight + ["build_kernel", "verify_kernel", "package_anykernel", "package_boot"]
+        for mode, expected in (("integrate", integrate), ("preflight", preflight), ("full", full)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                result, order, evidence = self._build(root, mode)
+                self.assertTrue(result.success, result.message)
+                self.assertEqual(order, expected + ["write_build_info"])
+                self.assertEqual(evidence.called, mode == "full")
 
     def test_config_failure_stops_before_kernel_compilation(self):
         with tempfile.TemporaryDirectory() as root:
-            builder = KernelBuilder(BuildConfig(), root)
-            methods = ("_preflight", "clone_repositories", "setup_repo_tool", "init_and_sync_kernel",
-                       "configure_kernel_toolchain", "add_kernelsu", "apply_susfs_patches",
-                       "apply_feature_patches", "apply_zram_patches", "configure_kernel",
-                       "configure_kernel_name", "show_kernel_config", "configure_build_fragment",
-                       "_verify_source_mode", "write_build_info", "build_kernel", "verify_checkouts")
-            for method in methods:
-                setattr(builder, method, Mock())
-            builder.verify_checkouts.return_value = {}
-            builder.generate_and_verify_config = Mock(side_effect=RuntimeError("bad final config"))
-            with patch("kernel_builder.write_sources"), patch("kernel_builder.logger"):
-                result = builder.build()
-            self.assertFalse(result.success)
-            self.assertIn("bad final config", result.message)
-            builder.build_kernel.assert_not_called()
+            result, order, evidence = self._build(
+                root, "full", generate_and_verify_config=RuntimeError("bad final config"))
+        self.assertFalse(result.success)
+        self.assertIn("bad final config", result.message)
+        self.assertNotIn("build_kernel", order)
+        self.assertEqual(order[-1], "write_build_info")
+        evidence.assert_not_called()
+
+    def test_unavailable_crc_reference_stops_before_sources_are_synced(self):
+        with tempfile.TemporaryDirectory() as root:
+            result, order, _ = self._build(
+                root, "full", download_abi_reference=RuntimeError("reference unavailable"))
+        self.assertFalse(result.success)
+        self.assertIn("reference unavailable", result.message)
+        self.assertEqual(order, ["_preflight", "write_build_info"])
 
 
 if __name__ == "__main__":

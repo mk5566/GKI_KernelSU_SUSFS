@@ -1,16 +1,12 @@
 """One kernel: the newest official android13-5.15 GKI stable."""
-from dataclasses import dataclass, field
-from enum import Enum
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import re
 
 
-class KSUChannel(str, Enum):
-    STABLE = "stable"
-    DEV = "dev"
-
-
 ANDROID_FAMILY = "android13-5.15"
+GKI_URL = "https://android.googlesource.com/kernel/common"
+MANIFEST_URL = "https://android.googlesource.com/kernel/manifest"
 KSU_REPO_CONFIG = {"repo_url": "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git",
                    # Upstream's own Forgejo. It moved from git.zako...:20004 on
                    # 2026-12-17 (SukiSU-Nova main 8910f02); the old host now
@@ -23,6 +19,7 @@ KSU_REPO_CONFIG = {"repo_url": "https://git.nya.shirkneko.top:20003/shirkneko/Su
 SUSFS_REPO_CONFIG = {
     "repo_url": "https://gitlab.com/simonpunk/susfs4ksu.git", "branch": "gki-android13-5.15",
 }
+SUSFS_PATCH = "50_add_susfs_in_gki-android13-5.15.patch"
 SUKISU_PATCH_REPO_CONFIG = {
     "repo_url": "https://github.com/SukiSU-Nova/SukiSU_patch.git", "branch": "main",
 }
@@ -30,6 +27,18 @@ ANYKERNEL_CONFIG = {
     "repo_url": "https://github.com/WildKernels/AnyKernel3.git", "branch": "gki-2.0",
 }
 REPO_TOOL_CONFIG = {"repo_url": "https://gerrit.googlesource.com/git-repo", "branch": "stable"}
+# Every source that follows a branch: BuildConfig records `<name>_commit`.
+BRANCH_SOURCES = {
+    "sukisu": KSU_REPO_CONFIG, "susfs": SUSFS_REPO_CONFIG,
+    "sukisu_patch": SUKISU_PATCH_REPO_CONFIG, "anykernel": ANYKERNEL_CONFIG,
+    "repo": REPO_TOOL_CONFIG,
+}
+# Where the build workspace holds each of them.
+CHECKOUT_DIRS = {
+    "sukisu": f"{ANDROID_FAMILY}/KernelSU", "susfs": "susfs4ksu",
+    "sukisu_patch": "SukiSU_patch", "anykernel": "AnyKernel3",
+    "repo": f"{ANDROID_FAMILY}/.repo/repo",
+}
 # Reviewed code embedded in patches/. New upstream code needs a reviewed port,
 # not a blind replacement of the frozen Android interfaces.
 LZ4_RELEASE = "v1.11.1"
@@ -62,8 +71,6 @@ REPO_SYNC_PROJECTS = (
 
 @dataclass
 class BuildConfig:
-    sukisu_channel: str = KSUChannel.STABLE.value
-    sukisu_tag: str = ""
     sukisu_commit: str = ""
     gki_tag: str = ""
     gki_commit: str = ""
@@ -80,7 +87,6 @@ class BuildConfig:
     upstream_status: dict = field(default_factory=dict)
 
     def __post_init__(self):
-        self.sukisu_channel = KSUChannel(self.sukisu_channel).value
         if not isinstance(self.source_projects, (tuple, list)) or any(
                 not isinstance(project, (tuple, list)) or len(project) != 3
                 or not all(isinstance(value, str) for value in project)
@@ -89,8 +95,7 @@ class BuildConfig:
         self.source_projects = tuple(tuple(project) for project in self.source_projects)
 
     def validate(self):
-        for name in ("gki_commit", "manifest_commit", "sukisu_commit", "susfs_commit",
-                     "sukisu_patch_commit", "anykernel_commit", "repo_commit"):
+        for name in ("gki_commit", "manifest_commit", *(f"{source}_commit" for source in BRANCH_SOURCES)):
             if not isinstance(getattr(self, name), str) or not re.fullmatch(r"[0-9a-f]{40}", getattr(self, name)):
                 raise RuntimeError(f"Resolve {name} to an exact commit before building")
         match = re.fullmatch(r"android13-5\.15-(\d{4}-(?:0[1-9]|1[0-2]))_r[1-9]\d*", self.gki_tag)
@@ -109,36 +114,12 @@ class BuildConfig:
             raise RuntimeError("Certified manifest missing required projects or matching common commit")
 
     @property
-    def config_name(self):
-        return ANDROID_FAMILY
-
-    @property
     def artifact_stem(self):
-        sublevel = self.kernel_version.rsplit(".", 1)[-1]
-        return f"{ANDROID_FAMILY}.{sublevel}-sukisu-{self.sukisu_channel}"
-
-    def get_susfs_patch_filename(self):
-        return "50_add_susfs_in_gki-android13-5.15.patch"
+        return f"{ANDROID_FAMILY}.{self.kernel_version.rsplit('.', 1)[-1]}-sukisu"
 
     def to_dict(self):
-        return {
-            "sukisu_channel": self.sukisu_channel,
-            "sukisu_tag": self.sukisu_tag,
-            "sukisu_commit": self.sukisu_commit,
-            "gki_tag": self.gki_tag,
-            "gki_commit": self.gki_commit,
-            "kernel_version": self.kernel_version,
-            "manifest_branch": self.manifest_branch,
-            "manifest_commit": self.manifest_commit,
-            "official_build_id": self.official_build_id,
-            "source_projects": self.source_projects,
-            "susfs_commit": self.susfs_commit,
-            "sukisu_patch_commit": self.sukisu_patch_commit,
-            "anykernel_commit": self.anykernel_commit,
-            "repo_commit": self.repo_commit,
-            "upstream_status": self.upstream_status,
-            "lz4_release": LZ4_RELEASE,
-            "lz4_commit": LZ4_REVISION,
-            "bbr_commit": BBR_REVISION,
-            "artifact_stem": self.artifact_stem,
-        }
+        """The source lock: every resolved input, not host-local options."""
+        record = asdict(self)
+        del record["base_boot"]
+        return record | {"lz4_release": LZ4_RELEASE, "lz4_commit": LZ4_REVISION,
+                         "bbr_commit": BBR_REVISION, "artifact_stem": self.artifact_stem}

@@ -11,10 +11,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from abi import artifact_url, read_symvers, verify_gki_abi
+from abi import artifact_url, download_gki_reference, verify_gki_abi
 from kernel_builder import REPO_SYNC_PROJECTS
 from target import GKI_RELEASES_URL, GKI_URL, MANIFEST_URL, resolve_gki
-from evidence import load_sources
+from source_lock import load_sources
 
 
 class CertifiedArtifactTests(unittest.TestCase):
@@ -52,8 +52,9 @@ class CertifiedArtifactTests(unittest.TestCase):
             return f"{self.manifest_commit}\trefs/heads/{self.branch}\n"
         self.fail(f"Unexpected git request: {args}")
 
-    def urlopen(self, url, timeout):
+    def urlopen(self, request, timeout):
         self.assertGreater(timeout, 0)
+        url = request.full_url
         # A changed URL, including a regression to the internal /url API,
         # must fail rather than being accepted by an unrestricted mock.
         self.assertIn(url, self.responses)
@@ -71,7 +72,7 @@ class CertifiedArtifactTests(unittest.TestCase):
         self.assertEqual(target.official_build_id, self.build_id)
         self.assertEqual(target.source_projects, (
             ("kernel/common", "common", self.commit), ("kernel/build", "build", "c" * 40)))
-        self.assertEqual(request.call_args_list[-1].args, (self.manifest_url,))
+        self.assertEqual(request.call_args_list[-1].args[0].full_url, self.manifest_url)
 
     def test_downloaded_manifest_still_requires_matching_kernel_and_pinned_tools(self):
         for manifest, message in (
@@ -99,39 +100,40 @@ class CertifiedArtifactTests(unittest.TestCase):
                 built = Path(temp) / "built.symvers"
                 reference = Path(temp) / "reference.symvers"
                 built.write_text(built_text, encoding="utf-8")
+                self.assertEqual(download_gki_reference(self.build_id, reference), 1)
                 if valid:
-                    self.assertEqual(verify_gki_abi(self.build_id, built, reference), 1)
+                    self.assertEqual(verify_gki_abi(built, reference), 1)
                 else:
                     with self.assertRaisesRegex(RuntimeError, "GKI ABI mismatch"):
-                        verify_gki_abi(self.build_id, built, reference)
+                        verify_gki_abi(built, reference)
                 self.assertEqual(reference.read_text(encoding="utf-8"), reference_text)
-                request.assert_called_once_with(self.symvers_url, timeout=60)
+                request.assert_called_once()
+                self.assertEqual(request.call_args.args[0].full_url, self.symvers_url)
 
     def test_certified_export_policy_drift_is_fatal_even_with_matching_crc(self):
         reference_text = "0x12345678 alloc_pages vmlinux EXPORT_SYMBOL\n"
-        self.responses[self.symvers_url] = reference_text.encode()
-        with tempfile.TemporaryDirectory() as temp, patch("urllib.request.urlopen", side_effect=self.urlopen):
+        with tempfile.TemporaryDirectory() as temp:
             built, reference = Path(temp)/"built.symvers", Path(temp)/"reference.symvers"
+            reference.write_text(reference_text)
             for changed in (reference_text.replace("EXPORT_SYMBOL", "EXPORT_SYMBOL_GPL"),
                             reference_text.rstrip() + " VENDOR_PRIVATE\n"):
                 built.write_text(changed)
                 with self.subTest(row=changed), self.assertRaisesRegex(RuntimeError, "metadata mismatch"):
-                    verify_gki_abi(self.build_id, built, reference)
+                    verify_gki_abi(built, reference)
 
     def test_invalid_or_unavailable_reference_is_not_replaced_or_skipped(self):
         with tempfile.TemporaryDirectory() as temp:
-            built = Path(temp) / "built.symvers"
-            built.write_text("0x12345678\talloc_pages\tvmlinux\tEXPORT_SYMBOL\n", encoding="utf-8")
             reference = Path(temp) / "reference.symvers"
             with patch("urllib.request.urlopen", return_value=io.BytesIO(b"<html>Login</html>")):
                 with self.assertRaisesRegex(RuntimeError, "Malformed GKI symbol"):
-                    verify_gki_abi(self.build_id, built, reference)
+                    download_gki_reference(self.build_id, reference)
             error = urllib.error.HTTPError(self.symvers_url, 501, "Not implemented", {}, io.BytesIO())
             self.addCleanup(error.close)
             with patch("urllib.request.urlopen", side_effect=error) as request:
-                with self.assertRaises(urllib.error.HTTPError):
-                    verify_gki_abi(self.build_id, built, reference)
+                with self.assertRaisesRegex(RuntimeError, "HTTP 501; no stale fallback"):
+                    download_gki_reference(self.build_id, reference)
                 self.assertEqual(request.call_count, 1)
+            self.assertFalse(reference.exists())
 
     def test_artifact_names_cannot_switch_build_target_or_escape_the_path(self):
         for build_id, name in (("latest", "vmlinux.symvers"), ("123/other", "vmlinux.symvers"),
@@ -152,12 +154,11 @@ class CertifiedArtifactTests(unittest.TestCase):
         commit = target.gki_commit if source_record else target.commit
         tag = target.gki_tag if source_record else target.tag
         self.assertEqual(projects["common"], commit)
-        with urllib.request.urlopen(artifact_url(target.official_build_id, "vmlinux.symvers"),
-                                    timeout=60) as response:
-            symbols = read_symvers(response.read().decode("utf-8"))
-        self.assertGreater(len(symbols), 0)
+        with tempfile.TemporaryDirectory() as temp:
+            count = download_gki_reference(target.official_build_id, Path(temp) / "reference.symvers")
+        self.assertGreater(count, 0)
         print(f"\nCertified downloads verified: {tag}, build {target.official_build_id}, "
-              f"{len(target.source_projects)} pinned projects, {len(symbols)} reference exports")
+              f"{len(target.source_projects)} pinned projects, {count} reference exports")
 
 
 if __name__ == "__main__":

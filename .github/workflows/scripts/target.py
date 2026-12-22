@@ -1,25 +1,19 @@
-"""Resolve the newest official android13-5.15 stable and the SukiSU channel."""
+"""Resolve the newest certified android13-5.15 release and check reviewed baselines."""
+import base64
 import hashlib
 import os
 import re
-import urllib.request
-import base64
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+
 from abi import artifact_url
 from build_runtime import run_git
-from dataclasses import dataclass
-from config import (KSU_REPO_CONFIG, SUSFS_REPO_CONFIG, SUKISU_PATCH_REPO_CONFIG, ANYKERNEL_CONFIG,
-                    LZ4_RELEASE, LZ4_REVISION, LZ4_REPO_URL, LZ4_UPSTREAM_SHA256,
-                    BBR_REVISION, BBR_REPO_CONFIG, ACTION_PINS)
-from upstream_policy import (fetch_bytes, latest_release, expected_reviewed_ports,
-                             expected_actions, verify_workflow_pins)
+from config import (ACTION_PINS, BBR_REPO_CONFIG, BBR_REVISION, GKI_URL, LZ4_RELEASE, LZ4_REPO_URL,
+                    LZ4_REVISION, LZ4_UPSTREAM_SHA256, MANIFEST_URL)
+from upstream_policy import (expected_actions, expected_reviewed_ports, fetch_bytes, latest_release,
+                             verify_workflow_pins)
 
-
-GKI_URL = "https://android.googlesource.com/kernel/common"
-MANIFEST_URL = "https://android.googlesource.com/kernel/manifest"
-KSU_URL = KSU_REPO_CONFIG["repo_url"]
 GKI_RE = re.compile(r"^android13-5\.15-(\d{4})-(\d{2})_r(\d+)$")
-MANIFEST_RE = re.compile(r"^common-android13-5\.15-\d{4}-\d{2}$")
 GKI_RELEASES_URL = "https://source.android.com/docs/core/architecture/kernel/gki-android13-5_15-release-builds"
 
 
@@ -71,15 +65,6 @@ def peeled_commit(refs, tag):
     return commit
 
 
-def choose_manifest_branch(output):
-    branches = [ref.removeprefix("refs/heads/")
-                for _, ref in (line.split("\t", 1) for line in output.splitlines())]
-    candidates = [name for name in branches if MANIFEST_RE.fullmatch(name)]
-    if not candidates:
-        raise RuntimeError("No official android13-5.15 monthly manifest branch")
-    return max(candidates)
-
-
 def certified_releases(html):
     """Use rows containing certified downloads, excluding debug/point builds."""
     releases = {}
@@ -96,8 +81,7 @@ def certified_releases(html):
 
 
 def resolve_gki():
-    with urllib.request.urlopen(GKI_RELEASES_URL, timeout=30) as response:
-        published = certified_releases(response.read().decode("utf-8"))
+    published = certified_releases(fetch_bytes(GKI_RELEASES_URL).decode("utf-8"))
     refs = parse_refs(_git("ls-remote", "--tags", GKI_URL,
                            "android13-5.15-*_r*"))
     tag = choose_gki_tag(published)
@@ -108,15 +92,13 @@ def resolve_gki():
     manifest_commit = parse_refs(manifest_refs).get(f"refs/heads/{branch}")
     if not manifest_commit or not re.fullmatch(r"[0-9a-f]{40}", manifest_commit):
         raise RuntimeError(f"Cannot resolve matching manifest: {branch}")
-    with urllib.request.urlopen(f"{GKI_URL}/+/{commit}/Makefile?format=TEXT", timeout=30) as response:
-        makefile = base64.b64decode(response.read()).decode("utf-8")
+    makefile = base64.b64decode(fetch_bytes(f"{GKI_URL}/+/{commit}/Makefile?format=TEXT")).decode("utf-8")
     version = [re.search(rf"^{key}\s*=\s*(\d+)$", makefile, re.M)
                for key in ("VERSION", "PATCHLEVEL", "SUBLEVEL")]
     if not all(version) or [item[1] for item in version[:2]] != ["5", "15"]:
         raise RuntimeError(f"Invalid GKI version for {tag}")
     build_id = published[tag]
-    with urllib.request.urlopen(artifact_url(build_id, f"manifest_{build_id}.xml"), timeout=60) as response:
-        manifest = ET.fromstring(response.read())
+    manifest = ET.fromstring(fetch_bytes(artifact_url(build_id, f"manifest_{build_id}.xml")))
     projects = tuple((project.get("name"), project.get("path"), project.get("revision"))
                      for project in manifest.findall("project"))
     if not any(path == "common" and revision == commit for _, path, revision in projects):
@@ -136,27 +118,13 @@ def resolve_branch(repo):
     return sha
 
 
-def resolve_susfs():
-    return resolve_branch(SUSFS_REPO_CONFIG)
-
-
-def resolve_sukisu_patch():
-    return resolve_branch(SUKISU_PATCH_REPO_CONFIG)
-
-
-def resolve_anykernel():
-    return resolve_branch(ANYKERNEL_CONFIG)
-
-
-def check_reviewed_upstreams(strict=True):
+def check_reviewed_upstreams():
     """Fail closed on unreviewed upstream drift; never import a newer port blindly.
 
     Each successful fresh resolution proves freshness at observation time. An
     existing source lock replays the same revisions without chasing moving refs.
-    The old warning-only API is deliberately no longer supported.
+    There is deliberately no warning-only mode.
     """
-    if strict is not True:
-        raise RuntimeError("Warning-only upstream checks are disabled; strict=True is mandatory")
     verify_workflow_pins()
     bbr = resolve_branch(BBR_REPO_CONFIG)
     if bbr != BBR_REVISION:
@@ -186,18 +154,3 @@ def check_reviewed_upstreams(strict=True):
         if peeled_commit(refs, version) != expected:
             raise RuntimeError(f"Action release tag moved or pin mismatches upstream: {repo}@{version}")
     return {"reviewed_ports": expected_reviewed_ports(), "actions": expected_actions()}
-
-
-def resolve_sukisu(channel):
-    if channel not in ("stable", "dev"):
-        raise ValueError(f"Unknown SukiSU channel: {channel}")
-    # Both existing workflow choices follow the upstream `builtin` branch,
-    # which carries the KernelSU-side SUSFS integration natively. The default
-    # `main` branch has no SUSFS support. Resolve once so setup.sh and the
-    # kernel checkout use the same exact commit throughout this build.
-    ref = f"refs/heads/{KSU_REPO_CONFIG['branch']}"
-    output = _git("ls-remote", "--heads", KSU_URL, ref)
-    sha = parse_refs(output).get(ref, "")
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
-        raise RuntimeError("Cannot resolve SukiSU builtin branch")
-    return "", sha

@@ -11,12 +11,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from abi import read_symvers, compare_symvers, read_exports, compare_exports
+from abi import read_exports, compare_exports
 from boot_validation import verify_boot_image
 from build import parse_args, main
-from build_runtime import ShellCommand, log_excerpt, validate_build_environment
+from build_runtime import log_excerpt, validate_build_environment
 from config import BuildConfig, REPO_SYNC_PROJECTS, REPO_ROOT
 from config_checks import ConfigPolicy
+from defconfig import drop_builtin_modules
 from integrity import atomic_json, read_json
 from kernel_builder import KernelBuilder
 from patch_plan import make_patch_plan
@@ -57,21 +58,24 @@ class SymversHardeningTests(unittest.TestCase):
                     "0x1234 bad vmlinux NOT_AN_EXPORT", "0x1 a vmlinux EXPORT_SYMBOL ns extra",
                     "wrong a module EXPORT_SYMBOL", "0x1 9bad vmlinux EXPORT_SYMBOL"):
             with self.subTest(row=bad), self.assertRaisesRegex(RuntimeError, "Malformed"):
-                read_symvers(self.ROW + bad)
+                read_exports(self.ROW + bad)
 
     def test_duplicate_symbols_are_fatal_even_with_identical_crcs(self):
         for duplicate in (self.ROW, self.ROW.replace("12345678", "87654321"),
                           self.ROW.replace("vmlinux", "drivers/test")):
             with self.subTest(row=duplicate), self.assertRaisesRegex(RuntimeError, "Duplicate"):
-                read_symvers(self.ROW + duplicate)
+                read_exports(self.ROW + duplicate)
 
     def test_module_exports_and_namespaces_are_parsed_without_widening_crc_scope(self):
-        result = read_symvers(self.ROW + "0xABCDEF01 module_api test/mod EXPORT_SYMBOL_GPL ns\n")
-        self.assertEqual(result, {"alloc_pages": "0x12345678"})
-        self.assertEqual(read_symvers("0X000012AB x vmlinux EXPORT_SYMBOL_GPL ns\n"), {"x": "0x000012ab"})
-        self.assertEqual(compare_symvers({"x": "0x000012ab"}, {"x": "0x12AB", "extra": "0x1"}), 1)
+        result = read_exports(self.ROW + "0xABCDEF01 module_api test/mod EXPORT_SYMBOL_GPL ns\n")
+        self.assertEqual({name: entry.crc for name, entry in result.items()}, {"alloc_pages": "0x12345678"})
+        # CRC spelling is normalized; extra built-in exports are permitted.
+        reference = read_exports("0X000012AB x vmlinux EXPORT_SYMBOL_GPL ns\n")
+        self.assertEqual(reference["x"].crc, "0x000012ab")
+        self.assertEqual(compare_exports(reference, read_exports(
+            "0x12ab x vmlinux EXPORT_SYMBOL_GPL ns\n0x1 extra vmlinux EXPORT_SYMBOL\n")), 1)
         with self.assertRaises(RuntimeError):
-            compare_symvers({}, {})
+            compare_exports({}, {})
 
     def test_equal_crcs_do_not_mask_export_policy_changes(self):
         reference = read_exports(self.ROW)
@@ -126,30 +130,14 @@ class ProcessAndWorkspaceTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 1)
                     self.assertIn("disposable GitHub-hosted", result.stderr)
 
-    def test_empty_environment_is_not_replaced_with_ambient_secrets(self):
-        shell = ShellCommand(env={})
-        self.assertEqual(shell.env, {})
-        with patch("build_runtime.subprocess.run") as run:
-            shell.run(["echo", "a; exit 1"])
-            self.assertFalse(run.call_args.kwargs["shell"])
-            self.assertEqual(run.call_args.kwargs["env"], {})
-
-    def test_chdir_does_not_change_process_global_directory(self):
-        with tempfile.TemporaryDirectory() as temp:
-            builder = KernelBuilder(BuildConfig(), temp)
-            before = Path.cwd()
-            builder._chdir(builder.work_dir)
-            self.assertEqual(Path.cwd(), before)
-            self.assertEqual(builder.shell.cwd, str(builder.work_dir))
-
     def test_git_identity_is_process_scoped_and_preserves_prior_config_entries(self):
         with tempfile.TemporaryDirectory() as temp:
-            builder = KernelBuilder(BuildConfig(), temp)
+            builder = KernelBuilder(valid_build_config(), temp)
             builder.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="test.keep", GIT_CONFIG_VALUE_0="yes")
             before = os.environ.copy()
-            with patch.object(builder, "_run_cmd") as run:
-                builder._ensure_git_identity()
-                run.assert_not_called()
+            with patch("kernel_builder.fetch_bytes", return_value=b""), patch("kernel_builder.subprocess.run") as run:
+                builder.sync_kernel()
+            self.assertTrue(all(call.args[0][0].endswith("repo") for call in run.call_args_list))
             self.assertEqual(builder.env["GIT_CONFIG_COUNT"], "3")
             self.assertEqual(builder.env["GIT_CONFIG_VALUE_0"], "yes")
             self.assertNotIn("safe.directory", builder.env.values())
@@ -167,18 +155,30 @@ class ProcessAndWorkspaceTests(unittest.TestCase):
                 validate_build_environment({key: value})
         validate_build_environment({"PATH": "/usr/bin", "SKIP_DEFCONFIG": "", "MALLOC_ARENA_MAX": "2"})
 
-    def test_rejected_workspace_preserves_existing_failure_evidence(self):
+    def test_rejected_workspace_preserves_every_existing_file(self):
+        # An allow-list: files this version has never heard of count as well.
+        for name in ("BUILD_INFO.md", "evidence/keep", "future-output.bin", "android13-5.15/common/file"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                builder = KernelBuilder(valid_build_config(), temp)
+                original = builder.workspace / name
+                original.parent.mkdir(parents=True, exist_ok=True)
+                original.write_bytes(b"existing evidence must survive")
+                with patch("kernel_builder.logger"), patch("kernel_builder.write_sources") as write:
+                    result = builder.build()
+                self.assertFalse(result.success)
+                self.assertIn("fresh workspace", result.message)
+                self.assertEqual(original.read_bytes(), b"existing evidence must survive")
+                write.assert_not_called()
+                self.assertFalse((builder.workspace / ".build.lock").exists())
+                self.assertEqual((builder.workspace / "BUILD_INFO.md").exists(), name == "BUILD_INFO.md")
+
+    def test_workspace_holding_only_the_resolved_sources_is_fresh(self):
         with tempfile.TemporaryDirectory() as temp:
             builder = KernelBuilder(valid_build_config(), temp)
-            original = builder.workspace / "BUILD_INFO.md"
-            original.write_bytes(b"existing evidence must survive")
-            with patch("kernel_builder.logger"), patch("kernel_builder.write_sources") as write:
-                result = builder.build()
-            self.assertFalse(result.success)
-            self.assertIn("fresh workspace", result.message)
-            self.assertEqual(original.read_bytes(), b"existing evidence must survive")
-            write.assert_not_called()
-            self.assertFalse((builder.workspace / ".build.lock").exists())
+            (builder.workspace / "sources.json").touch()
+            with patch("kernel_builder.shutil.which", return_value="tool"), \
+                 patch("kernel_builder.validate_build_environment"):
+                builder._preflight()
 
     def test_competing_workspace_lock_is_not_removed(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -192,43 +192,26 @@ class ProcessAndWorkspaceTests(unittest.TestCase):
             self.assertFalse((builder.workspace / "BUILD_INFO.md").exists())
 
     def test_module_list_filter_is_exact_not_substring_based(self):
-        with tempfile.TemporaryDirectory() as temp:
-            builder = KernelBuilder(BuildConfig(), temp)
-            config = builder._defconfig_path()
-            config.parent.mkdir(parents=True)
-            config.write_text("CONFIG_ZRAM=m\n")
-            android = builder.work_dir / "common/android"
-            android.mkdir()
-            modules = android / "gki_modules"
-            kept = "# zram is built-in\ndrivers/test/zram_helper.ko\nmm/zsmalloc_debug.ko\n"
-            modules.write_text(kept + "drivers/block/zram/zram.ko\nmm/zsmalloc.ko\n")
-            builder._configure_zram()
-            self.assertEqual(modules.read_text(), kept)
+        kept = "# zram is built-in\ndrivers/test/zram_helper.ko\nmm/zsmalloc_debug.ko\n\n# mm/zsmalloc.ko\n"
+        self.assertEqual(drop_builtin_modules(kept + "drivers/block/zram/zram.ko\nmm/zsmalloc.ko\n"), kept)
 
     def test_failed_packaging_always_removes_staged_image(self):
         with tempfile.TemporaryDirectory() as temp:
             builder = KernelBuilder(BuildConfig(), temp)
-            image = builder._kernel_image_path()
-            image.parent.mkdir(parents=True)
-            image.write_bytes(b"image")
-            builder.anykernel_dir.mkdir()
+            builder.image.parent.mkdir(parents=True)
+            builder.image.write_bytes(b"image")
+            anykernel = builder.checkout_dir("anykernel")
+            anykernel.mkdir()
             with patch("kernel_builder.subprocess.run", side_effect=subprocess.CalledProcessError(1, ["zip"])):
                 with self.assertRaises(subprocess.CalledProcessError):
-                    builder.create_anykernel_zips()
-            self.assertFalse((builder.anykernel_dir / "Image").exists())
+                    builder.package_anykernel()
+            self.assertFalse((anykernel / "Image").exists())
 
-    def test_post_compile_error_is_preserved_not_replaced_with_generic_compile_failure(self):
+    def test_successful_compile_without_an_image_is_fatal(self):
         with tempfile.TemporaryDirectory() as temp:
             builder = KernelBuilder(BuildConfig(), temp)
-            image = builder._kernel_image_path()
-            image.parent.mkdir(parents=True)
-            image.write_bytes(b"image")
-            with patch.object(builder, "_run_kernel_build", return_value=subprocess.CompletedProcess([], 0)), \
-                 patch.object(builder, "_verify_generated_config", side_effect=RuntimeError("CFI validation failure")), \
-                 patch("kernel_builder.logger"):
-                self.assertFalse(builder.build_kernel())
-            self.assertIn("CFI validation failure", builder.build_error_excerpt)
-            self.assertEqual(builder.abi_symbol_count, 0)
+            with patch.object(builder, "_run_build_sh"), self.assertRaisesRegex(RuntimeError, "Image is missing"):
+                builder.build_kernel()
 
     def test_phase_timing_records_failure_without_swallowing_it(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -263,11 +246,20 @@ class ProcessAndWorkspaceTests(unittest.TestCase):
 
 
 class InputAndProvenanceTests(unittest.TestCase):
+    def test_builder_inputs_have_one_line_ending_on_every_platform(self):
+        # sources.json hashes working-tree bytes. A CRLF checkout would record
+        # a different builder than CI for the same commit, and break ci_runner.sh.
+        for name in local_sources():
+            with self.subTest(path=name):
+                self.assertNotIn(b"\r\n", (REPO_ROOT / name).read_bytes())
+
     def test_conflicting_cli_modes_fail_before_network_resolution(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parse_args(["--resolve-only", "--preflight-only"])
-        with patch("build.load_sources") as load, self.assertRaisesRegex(RuntimeError, "strict-upstreams"):
-            main(["--sources", "unused.json", "--strict-upstreams"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--integrate-only", "--preflight-only"])
+        with patch("build.load_sources") as load, self.assertRaisesRegex(RuntimeError, "Do not override"):
+            main(["--sources", "unused.json", "--susfs-commit", "a" * 40])
         load.assert_not_called()
 
     def test_malformed_project_shapes_and_invalid_months_are_rejected(self):
@@ -304,6 +296,7 @@ class InputAndProvenanceTests(unittest.TestCase):
                      ".github/workflows/scripts/kernel_profile.py", ".github/workflows/scripts/config_checks.py"):
             self.assertIn(path, hashes)
 
+    @unittest.skipIf(os.name == "nt", "creating symlinks needs a Windows privilege")
     def test_dangling_input_symlinks_are_not_silently_omitted(self):
         with tempfile.TemporaryDirectory() as temp, patch("source_lock.REPO_ROOT", Path(temp)):
             root = Path(temp)
@@ -345,7 +338,6 @@ class InputAndProvenanceTests(unittest.TestCase):
         self.assertNotIn("actions/cache", text)
         trigger = text.split("on:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(re.findall(r"^  ([a-z_]+):", trigger, re.M), ["workflow_dispatch"])
-        self.assertIn("default: stable", trigger)
 
 
 if __name__ == "__main__":

@@ -1,18 +1,11 @@
 # Validation without a phone
 
-## 1. Replace and inspect
+## 1. Start from a committed checkout
 
-Use the complete replacement source archive, including `.github`, `.gitignore`,
-and `.gitattributes`. Keep your existing `.git` directory and repository history;
-the archive intentionally contains no `.git` directory. Make a backup or use a
-clean checkout first. Overlay the supplied tree, inspect `git diff --stat` and
-`git diff --check`, and review any unrelated local changes separately. No
-original patch file or application-order file is changed by this refresh.
-The earlier optional BBR owner-check proposal is not applied.
-
-Commit approved builder changes in your real repository before resolving build
-inputs. No artificial test commit is included in the source archive or usable as upstream provenance. Do not reuse source locks produced before
-builder inputs changed.
+Review `git diff --stat` and `git diff --check`, then commit approved builder
+changes before resolving build inputs. `sources.json` records the builder commit
+and the hash of every builder input, so a lock produced before either changed is
+rejected. Generate a new one instead of reusing it.
 
 ## 2. Run the offline gates
 
@@ -45,7 +38,7 @@ set -euo pipefail
 ROOT="$PWD"
 SCRIPT="$ROOT/.github/workflows/scripts/build.py"
 LOCK_DIR="$(mktemp -d /tmp/gki-lock.XXXXXX)"
-python "$SCRIPT" --resolve-only --sukisu-channel stable --workspace "$LOCK_DIR"
+python "$SCRIPT" --resolve-only --workspace "$LOCK_DIR"
 
 SUKISU_DIR="$(mktemp -d /tmp/gki-sukisu-test.XXXXXX)"
 COMMIT="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["sukisu_commit"])' "$LOCK_DIR/sources.json")"
@@ -63,13 +56,17 @@ Review `sources.json`: the selected tag must be published with certified
 downloads; the kernel and every required project must be exact commits from its
 matching certified manifest. Schema-2 `upstream_status` must record canonical
 origins, compatible selectors, checked BBR/LZ4 baselines, original LZ4 hashes,
-and current full-SHA action pins. Default resolution is mandatory-strict;
-`--strict-upstreams` is now only a compatibility alias during resolution and is
-not accepted with `--sources`. There is no non-strict build mode. A controlled
+and current full-SHA action pins. Resolution is always strict; there is no
+non-strict build mode. A controlled
 explicit commit override is labeled as such and is not a latest-source run.
 Never substitute a moving branch, stale release, or another build's CRC
-reference when a download/check fails. GitHub API rate limits also fail closed;
-retry after the service is available rather than weakening the checks.
+reference when a download/check fails. Latest release tags are read from GitHub's
+`releases/latest` redirect, which has no API rate limit. If a check fails, retry
+later rather than weakening it.
+
+To test only whether the patch stack still applies, add `--integrate-only` with a
+fresh workspace. It clones the kernel source without the toolchain and stops before
+any configuration is generated. The weekly upstream check runs exactly this.
 
 ## 4. Run certified-environment configuration preflight
 
@@ -87,8 +84,9 @@ python "$SCRIPT" --sources "$LOCK_DIR/sources.json" \
 
 Inspect `preflight.log`, `precompile.config`, `CONFIG_REPORT.json`,
 `PATCH_REPORT.json`, `checkouts.json`, `BUILD_TIMINGS.json`, and `BUILD_INFO.md`.
-Required patches and the generated profile must pass. This mode stops before
-kernel compilation and **does not** claim certified CRC verification.
+Required patches and the generated profile must pass. The certified CRC reference
+is downloaded before sources are synced, but this mode stops before kernel
+compilation and **does not** claim certified CRC verification.
 
 ## 5. Build and verify, using a separate fresh workspace
 
@@ -138,10 +136,8 @@ callback contracts; examine actual vendor modules where needed. The existing
 `__GENKSYMS__` guards make CRC-only conclusions particularly insufficient.
 
 For a kernel proposal, rerun all previous gates after applying it and resolving a
-new source lock. The separate exact-owner proposal includes a host regression
-that reproduces the prefix collision and tests the proposed fix; that is not a
-substitute for applying the full stack to the resolved kernel and compiling it.
+new source lock.
 
 No flashing, booting, release publication, or workflow dispatch is performed by
-these validation instructions automatically. The hosted workflow itself remains
-manual-only.
+these validation instructions automatically. The hosted build workflow remains
+manual-only; the scheduled upstream check never compiles.

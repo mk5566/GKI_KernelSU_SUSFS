@@ -13,8 +13,9 @@ Android 13 GKI 5.15 release through `.github/workflows/kernel-build.yml`.
   retagged, inconsistent, or cannot be verified. Do not reinstate warning-only
   behavior, silently downgrade, or replace reviewed private ports with raw
   upstream Linux/userspace files. Freshness does not establish binary KMI.
-- Keep `workflow_dispatch` as the only build trigger and `stable` as the default
-  SukiSU channel. Do not dispatch builds or publish releases during project cleanup.
+- Keep `workflow_dispatch` as the only build trigger. The scheduled
+  `upstream-check.yml` may only resolve sources and apply patches; it must never
+  compile or publish. Do not dispatch builds or publish releases during project cleanup.
 - Keep required-patch failures, generated-config checks and certified export CRC
   checks fatal. Retain the existing boot packaging behavior.
 - Fix bugs at their cause, reasoning from first principles and established best
@@ -33,8 +34,9 @@ Android 13 GKI 5.15 release through `.github/workflows/kernel-build.yml`.
 
 - Reviewed selections live in `kernel_profile.py`; generated-config policy lives
   in `config_checks.py`. Preserve their values when reorganizing the builder.
-  AOSP's `TOOL_ARGS` is a Bash array: pass `"${TOOL_ARGS[@]}"` to preflight
-  `olddefconfig`, not scalar expansion. Record the complete precompile/final
+  The certified `_setup_env.sh` exports `TOOL_ARGS` as one space-separated string.
+  Pass it to preflight `olddefconfig` unquoted, as `${TOOL_ARGS[@]}`: quoting would
+  merge every option into one argument. Record the complete precompile/final
   config delta and verify both stages; do not assume AOSP leaves every
   non-profile configuration value unchanged after its defconfig hook.
 - Certified CRC equality is necessary, not a complete binary KMI proof. Keep
@@ -51,9 +53,9 @@ Android 13 GKI 5.15 release through `.github/workflows/kernel-build.yml`.
   `GKI_REQUIRE_NATIVE=1 GKI_TEST_SANITIZERS=1 python -X utf8 -m unittest discover -s .github/workflows/scripts/tests -v`
   and `bash -n .github/workflows/scripts/ci_runner.sh`. Host sanitizer tests do not
   replace certified compilation, full binary ABI analysis or device testing.
-- Both existing SukiSU labels currently resolve `builtin` HEAD. Keep `stable`
-  as the default, but do not document it as release-tag selection unless source
-  resolution is explicitly changed and independently reviewed.
+- SukiSU resolves `builtin` HEAD and there is no channel choice. Do not document it
+  as release-tag selection unless source resolution is explicitly changed and
+  independently reviewed.
 
 ## Upstream refresh policy
 

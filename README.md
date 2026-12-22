@@ -16,7 +16,7 @@ release, moved release tag, mismatched original LZ4 source hash, newer reviewed
 GitHub Action release, or an unavailable required freshness check. There is no
 warning-only fallback and no automatic import of unreviewed kernel code.
 
-See [upstream status and policy](docs/UPSTREAM_STATUS.md) for the 2026-11-20
+See [upstream status and policy](docs/UPSTREAM_STATUS.md) for the latest
 observations, exact source selectors, migration notes, and remaining acceptance
 gates. This is a complete builder repository; it intentionally does not vendor
 the full GKI tree, certified toolchain, or dynamically resolved helper trees.
@@ -24,13 +24,12 @@ the full GKI tree, certified toolchain, or dynamically resolved helper trees.
 ## Manual workflow
 
 Use `.github/workflows/kernel-build.yml` through **Run workflow** on `main`.
-`workflow_dispatch` remains the only trigger; `stable` remains the default.
+`workflow_dispatch` is the only build trigger, and there is nothing to choose:
+every run builds the same reviewed profile from current sources.
 
-**Channel semantics:** in this repository, both `stable` and `dev` resolve the
-same SukiSU **`builtin` branch HEAD**, then pin its exact commit for that run.
-These labels do not currently select a stable release versus a development
-branch. Manager compatibility requires the kernel's actual UAPI version, not
-merely a matching channel label. The build records that UAPI in `BUILD_INFO.md`.
+SukiSU comes from its **`builtin` branch HEAD**, pinned to an exact commit for that
+run. The manager must support the kernel's UAPI version, which the build records in
+`BUILD_INFO.md`.
 The configured source is `https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git`
 (`builtin` branch), which declares kernel UAPI 7; do not assume an older
 manager is compatible with a new kernel without checking the recorded UAPI.
@@ -44,6 +43,18 @@ Successful runs upload `boot.img` and `AnyKernel3.zip`, plus a separate
 to distinguish reruns. Failed runs upload available logs and diagnostics instead
 of claiming successful evidence.
 
+## Weekly upstream check
+
+`.github/workflows/upstream-check.yml` runs every Monday, or by hand. It resolves
+today's sources with the same fatal freshness checks, applies the whole patch stack
+to them and writes the defconfig, using the same code as a build
+(`build.py --integrate-only`). It downloads no toolchain, compiles nothing and
+publishes nothing. A failure means the next build would fail too, and names the
+source or patch that needs attention. It cannot detect compile errors.
+
+GitHub runs schedules only from the default branch, and disables them in public
+repositories after 60 days without repository activity.
+
 ## Reviewed kernel profile
 
 **Integrity and toolchain.** Preserve the certified manifest's compiler and build
@@ -52,7 +63,8 @@ Preflight and compilation both run the certified AOSP `build/build.sh`. Missing
 required patches, configuration mismatches, missing frozen exports, CRC drift,
 and frozen export type/namespace drift are fatal.
 
-**SukiSU/SUSFS.** Built-in integration with SUSFS core and `SUS_MOUNT` enabled.
+**SukiSU/SUSFS.** Built-in integration with SUSFS core, its inline hooks (the only
+hook backend upstream supports with SUSFS) and `SUS_MOUNT` enabled.
 Other SUSFS subfeatures, KPM, and debug/informational root logging are disabled.
 Mount-only hiding is a deliberately narrow profile, not a universal root-hiding
 or application-integrity guarantee. The complete upstream filesystem patch is
@@ -87,7 +99,9 @@ and performance depend on the actual vendor/system environment and workload.
 | --- | --- |
 | CLI and exact dependency resolution | `build.py`, `target.py`, `config.py` |
 | Integration/build orchestration | `kernel_builder.py` |
-| Reviewed selections and generated-config verification | `kernel_profile.py`, `config_checks.py` |
+| SukiSU driver wiring and version checks | `sukisu.py` |
+| Reviewed selections, and applying them to the defconfig | `kernel_profile.py`, `defconfig.py` |
+| Generated-config verification | `config_checks.py` |
 | Freshness policy and resolve-once input provenance | `upstream_policy.py`, `source_lock.py` |
 | Patch ordering and applied-record verification | `patch_plan.py` |
 | Frozen exports and artifact payload identity | `abi.py`, `boot_validation.py` |
@@ -140,9 +154,19 @@ not an upstream revision. The two live integration tests are deliberately
 conditional; a default offline pass does not mean that those tests ran.
 
 See [validation instructions](docs/VALIDATION.md) for resolve-only, exact-lock
-preflight, full build, and artifact verification without using a phone. See
-[engineering review](docs/ENGINEERING_REVIEW.md) for findings, implemented changes,
-KMI limitations, and deferred kernel proposals.
+preflight, full build, and artifact verification without using a phone. Each patch
+directory has a README with its review notes:
+[BBR](patches/bbr/README.md) (including its open KMI question),
+[LZ4](patches/lz4/README.md), [SUSFS](patches/susfs/README.md),
+[tweaks](patches/tweaks/README.md) and [ZRAM](patches/zram/README.md).
+
+## Deliberately not done
+
+- **No cache of build outputs.** Restoring `out/` or skipping `mrproper` would break
+  the clean-build guarantee. A future cache may hold only immutable sources, keyed by
+  every pinned revision and verified after restore.
+- **No speculative tuning.** That covers `-mcpu` or aggressive optimizer flags, other
+  compilers, ThinLTO, and removing CFI, SELinux, MODVERSIONS or BTF.
 
 ## Packaging boundary
 

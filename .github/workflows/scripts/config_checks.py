@@ -41,34 +41,24 @@ class ConfigPolicy(KernelProfile):
     @classmethod
     def verify(cls, path: Path) -> dict:
         values = cls.parse(path)
-        # Every expectation below comes from one of the profile dicts, except
-        # the zram settings (which live with the zram defconfig edits) and the
-        # certified metadata/integrity settings guarded by the project rules.
+        # Certified metadata/integrity settings and values Kconfig derives.
+        # Everything the builder requests comes from the profile below.
         expected = {
-            "CONFIG_ZRAM": "y", "CONFIG_ZSMALLOC": "y",
-            "CONFIG_CRYPTO_LZ4KD": "y", "CONFIG_LZ4KD_COMPRESS": "y",
-            "CONFIG_LZ4KD_DECOMPRESS": "y", "CONFIG_ZRAM_DEF_COMP_LZ4": "y",
-            "CONFIG_ZRAM_DEF_COMP": '"lz4"', "CONFIG_ZRAM_WRITEBACK": "y",
-            "CONFIG_CRYPTO_LZ4": "y",
-            "CONFIG_LZ4_COMPRESS": "y", "CONFIG_LZ4_DECOMPRESS": "y",
-            "CONFIG_MODVERSIONS": "y", "CONFIG_CFI_CLANG": "y",
-            "CONFIG_LTO_CLANG_FULL": "y",
+            "CONFIG_ZRAM_DEF_COMP": '"lz4"',
             "CONFIG_DEBUG_INFO": "y", "CONFIG_DEBUG_INFO_BTF": "y",
             "CONFIG_DEBUG_INFO_BTF_MODULES": "y",
             "CONFIG_DEBUG_INFO_DWARF4": "y", "CONFIG_SECURITY_SELINUX": "y",
-            "CONFIG_MODULE_SIG_FORCE": "n",
             "CONFIG_LRU_GEN_STATS": "n", "CONFIG_LTO_CLANG_THIN": "n",
             "CONFIG_CFI_PERMISSIVE": "n",
         }
         # The root/logging/performance, network and runtime profiles are
         # asserted after Kconfig resolves dependencies, not from defconfig text.
-        expected.update({key: value or "n" for key, value in cls.KERNEL_CONFIG_UPDATES.items()})
+        expected.update(cls.KERNEL_CONFIG_UPDATES)
         expected.update(cls.NETWORK_CONFIG)
         expected.update(cls.RUNTIME_CONFIG)
-        for symbol in ("BIC", "HTCP", "WESTWOOD", "VEGAS", "VENO", "HYBLA",
-                       "ILLINOIS", "DCTCP", "CDG", "NV", "CUBIC"):
-            expected[f"CONFIG_TCP_CONG_{symbol}"] = "n"
-        for symbol in ("LZO", "LZORLE", "LZ4KD", "LZ4HC", "ZSTD", "DEFLATE", "842"):
+        expected.update(cls.ZRAM_CONFIG)
+        expected.update({f"CONFIG_TCP_CONG_{symbol}": "n" for symbol in cls.DISABLED_TCP_CONG})
+        for symbol in ("LZO", "LZORLE", "LZ4HC", "ZSTD", "DEFLATE", "842"):
             expected[f"CONFIG_ZRAM_DEF_COMP_{symbol}"] = "n"
         for key, want in expected.items():
             got = values.get(key, "n")
@@ -98,17 +88,10 @@ class ConfigPolicy(KernelProfile):
                 "at the certified default")
 
     @classmethod
-    def _verify_susfs_config(cls, config_or_values):
-        if isinstance(config_or_values, dict):
-            values = config_or_values
-        else:
-            values = cls.parse(config_or_values, "compiled kernel .config")
-        for symbol in ("CONFIG_KSU", "CONFIG_KPROBES", "CONFIG_KRETPROBES",
-                       "CONFIG_HAVE_SYSCALL_TRACEPOINTS", "CONFIG_KSU_SUSFS", "CONFIG_KSU_SUSFS_SUS_MOUNT"):
-            if values.get(symbol) != "y":
-                raise RuntimeError(f"Built-in SukiSU requires {symbol}=y in the compiled config")
-        enabled = {key for key, val in values.items()
-                   if key.startswith("CONFIG_KSU_SUSFS") and val in ("y", "m")}
+    def _verify_susfs_config(cls, values):
+        """The generic comparison cannot see options upstream added later."""
+        enabled = {key for key, value in values.items()
+                   if key.startswith("CONFIG_KSU_SUSFS") and value in ("y", "m")}
         expected = {key for key, value in cls.KERNEL_CONFIG_UPDATES.items()
                     if key.startswith("CONFIG_KSU_SUSFS") and value == "y"}
         if enabled != expected:

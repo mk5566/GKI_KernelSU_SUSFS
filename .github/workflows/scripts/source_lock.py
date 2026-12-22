@@ -5,7 +5,8 @@ import sys
 from dataclasses import fields
 from pathlib import Path
 
-from config import BuildConfig, REPO_ROOT, LZ4_RELEASE, LZ4_REVISION, BBR_REVISION
+from config import (ANDROID_FAMILY, BBR_REVISION, BRANCH_SOURCES, CHECKOUT_DIRS, LZ4_RELEASE,
+                    LZ4_REVISION, REPO_ROOT, REPO_SYNC_PROJECTS, BuildConfig)
 from integrity import sha256, atomic_json, read_json
 from upstream_policy import validate_upstream_status
 
@@ -39,6 +40,13 @@ def builder_revision() -> str:
 def builder_dirty() -> bool:
     return bool(subprocess.run(["git", "-C", str(REPO_ROOT), "status", "--porcelain"],
                               check=True, capture_output=True, text=True).stdout.strip())
+
+
+def expected_checkouts(config: BuildConfig) -> dict[str, str]:
+    """Workspace-relative path of every source tree and its locked revision."""
+    projects = {path: revision for _, path, revision in config.source_projects}
+    return ({f"{ANDROID_FAMILY}/{path}": projects[path] for path in REPO_SYNC_PROJECTS}
+            | {CHECKOUT_DIRS[name]: getattr(config, f"{name}_commit") for name in BRANCH_SOURCES})
 
 
 def write_sources(config: BuildConfig, workspace: str | Path) -> Path:

@@ -1,0 +1,42 @@
+name: Upstream Check
+
+# Resolves today's sources and applies the whole patch stack to them, so that
+# upstream breakage shows up before the next build. It never compiles.
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-check
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          check-latest: true
+      - name: Apply the patch stack to current upstream sources
+        shell: bash
+        run: |
+          python3 .github/workflows/scripts/build.py --integrate-only \
+            --workspace "$RUNNER_TEMP/gki-check"
+      - name: Summarize
+        if: always()
+        shell: bash
+        run: |
+          info="$RUNNER_TEMP/gki-check/BUILD_INFO.md"
+          if [ -f "$info" ]; then cat "$info" >> "$GITHUB_STEP_SUMMARY"; fi

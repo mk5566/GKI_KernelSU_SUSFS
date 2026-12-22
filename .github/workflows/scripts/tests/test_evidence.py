@@ -10,11 +10,12 @@ from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from config import BuildConfig, REPO_SYNC_PROJECTS
-from evidence import collect_evidence, write_sources, load_sources, sha256
+from config import BuildConfig, REPO_SYNC_PROJECTS, SUSFS_PATCH
+from evidence import collect_evidence
 from config_checks import ConfigPolicy
-from integrity import atomic_json
+from integrity import atomic_json, sha256
 from patch_plan import expected_patch_records
+from source_lock import load_sources, write_sources
 from upstream_policy import make_upstream_status, expected_reviewed_ports, expected_actions
 import test_build_modes as build_modes
 
@@ -67,10 +68,10 @@ class EvidenceTests(unittest.TestCase):
                     for stage in ("precompile", "final")})
         atomic_json(root / "CONFIG_DIFF.json", {})
         atomic_json(root / "BUILD_TIMINGS.json", {"fixture": {"status": "passed", "elapsed_seconds": 0.1}})
-        upstream = root / "susfs4ksu/kernel_patches" / config.get_susfs_patch_filename()
+        upstream = root / "susfs4ksu/kernel_patches" / SUSFS_PATCH
         upstream.parent.mkdir(parents=True)
         upstream.write_text("synthetic upstream patch fixture\n", encoding="utf-8")
-        atomic_json(root / "PATCH_REPORT.json", {"applied": expected_patch_records(config, root)})
+        atomic_json(root / "PATCH_REPORT.json", {"applied": expected_patch_records(root)})
         checkouts = {f"android13-5.15/{path}": revision for _, path, revision in config.source_projects}
         checkouts.update({"android13-5.15/.repo/repo": config.repo_commit,
                           "android13-5.15/KernelSU": config.sukisu_commit,
@@ -83,7 +84,7 @@ class EvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             config = self.prepare(root)
-            directory = collect_evidence(root, config.config_name, 1)
+            directory = collect_evidence(root, 1)
             sources = json.loads((directory / "sources.json").read_text())
             self.assertEqual(sources["anykernel_commit"], "c" * 40)
             self.assertEqual(sources["susfs_commit"], "a" * 40)
@@ -107,12 +108,12 @@ class EvidenceTests(unittest.TestCase):
                 config = self.prepare(root)
                 (root / missing).unlink()
                 with self.assertRaisesRegex(RuntimeError, "Missing or empty build evidence"):
-                    collect_evidence(root, config.config_name, 1)
+                    collect_evidence(root, 1)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             config = self.prepare(root)
             with self.assertRaisesRegex(RuntimeError, "successful certified CRC"):
-                collect_evidence(root, config.config_name, 0)
+                collect_evidence(root, 0)
 
     def test_resolved_sources_are_reusable_without_resolving_again_and_reject_drift(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -153,7 +154,7 @@ class EvidenceTests(unittest.TestCase):
                     table.write_text(text.replace("EXPORT_SYMBOL", "EXPORT_SYMBOL_GPL")
                                      if name == "export_type" else text.rstrip() + " new_namespace\n")
                 with self.assertRaises(RuntimeError):
-                    collect_evidence(root, config.config_name, 2 if name == "count" else 1)
+                    collect_evidence(root, 2 if name == "count" else 1)
 
     def test_packaged_image_pair_cannot_hide_a_different_compiled_kernel(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -161,7 +162,7 @@ class EvidenceTests(unittest.TestCase):
             config = self.prepare(root)
             (root / "android13-5.15/out/android13-5.15/dist/Image").write_bytes(b"different actual build")
             with self.assertRaisesRegex(RuntimeError, "compiled dist/Image"):
-                collect_evidence(root, config.config_name, 1)
+                collect_evidence(root, 1)
             self.assertFalse((root / "evidence").exists())
 
     def test_same_sized_wrong_boot_payload_is_fatal(self):
@@ -171,7 +172,7 @@ class EvidenceTests(unittest.TestCase):
             boot = root / "boot.img"
             boot.write_bytes(boot.read_bytes()[:-1] + b"!")
             with self.assertRaisesRegex(RuntimeError, "Boot kernel payload"):
-                collect_evidence(root, config.config_name, 1)
+                collect_evidence(root, 1)
 
     def test_self_consistent_forged_config_report_cannot_replace_policy_verification(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -183,7 +184,7 @@ class EvidenceTests(unittest.TestCase):
                 stage["expected"] = stage["actual"] = {"CONFIG_KSU": "y"}
             atomic_json(path, report)
             with self.assertRaisesRegex(RuntimeError, "configuration evidence"):
-                collect_evidence(root, config.config_name, 1)
+                collect_evidence(root, 1)
 
     def test_invalid_config_cannot_be_hidden_by_updating_its_report_hash(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -195,7 +196,7 @@ class EvidenceTests(unittest.TestCase):
             report["final"]["sha256"] = sha256(final)
             atomic_json(root / "CONFIG_REPORT.json", report)
             with self.assertRaisesRegex(RuntimeError, "CONFIG_CFI_CLANG"):
-                collect_evidence(root, config.config_name, 1)
+                collect_evidence(root, 1)
 
     def test_patch_order_hash_and_target_evidence_cannot_drift(self):
         for kind in ("order", "hash", "target", "upstream_content"):
@@ -211,11 +212,11 @@ class EvidenceTests(unittest.TestCase):
                 elif kind == "target":
                     record["applied"][0]["target"] = "wrong"
                 else:
-                    upstream = root / "susfs4ksu/kernel_patches" / config.get_susfs_patch_filename()
+                    upstream = root / "susfs4ksu/kernel_patches" / SUSFS_PATCH
                     upstream.write_text("replaced after application")
                 atomic_json(path, record)
                 with self.assertRaisesRegex(RuntimeError, "Applied patch"):
-                    collect_evidence(root, config.config_name, 1)
+                    collect_evidence(root, 1)
 
     def test_precompile_snapshot_and_delta_are_rechecked(self):
         for kind in ("snapshot", "delta"):
@@ -228,7 +229,7 @@ class EvidenceTests(unittest.TestCase):
                 else:
                     atomic_json(root / "CONFIG_DIFF.json", {"CONFIG_CFI_CLANG": {"final": "n"}})
                 with self.assertRaises(RuntimeError):
-                    collect_evidence(root, config.config_name, 1)
+                    collect_evidence(root, 1)
 
     def test_copy_failure_cannot_publish_partial_success_evidence(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -236,7 +237,7 @@ class EvidenceTests(unittest.TestCase):
             config = self.prepare(root)
             with patch("evidence.shutil.copy2", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
-                    collect_evidence(root, config.config_name, 1)
+                    collect_evidence(root, 1)
             self.assertFalse((root / "evidence").exists())
             self.assertEqual(list(root.glob(".evidence-*")), [])
 
@@ -248,7 +249,7 @@ class EvidenceTests(unittest.TestCase):
             evidence.mkdir()
             (evidence / "keep").write_bytes(b"preserve")
             with self.assertRaisesRegex(RuntimeError, "existing build evidence"):
-                collect_evidence(root, config.config_name, 1)
+                collect_evidence(root, 1)
             self.assertEqual((evidence / "keep").read_bytes(), b"preserve")
 
 

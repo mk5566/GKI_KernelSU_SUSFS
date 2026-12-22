@@ -2,19 +2,19 @@
 import copy
 import hashlib
 import io
+import http.client
 import json
 import os
-import re
 import sys
 import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import target
-from config import (ACTION_PINS, BBR_REVISION, KSU_REPO_CONFIG, LZ4_RELEASE, LZ4_REVISION,
+from config import (ACTION_PINS, BBR_REVISION, BRANCH_SOURCES, KSU_REPO_CONFIG, LZ4_RELEASE, LZ4_REVISION,
                     LZ4_REPO_URL, LZ4_UPSTREAM_SHA256, REPO_ROOT, SUSFS_REPO_CONFIG,
                     SUKISU_PATCH_REPO_CONFIG, ANYKERNEL_CONFIG)
 from source_lock import write_sources, load_sources
@@ -99,53 +99,42 @@ class ReviewedUpstreamTests(unittest.TestCase):
 
 
 class FetchProtocolTests(unittest.TestCase):
-    def test_latest_release_rejects_missing_flags_drafts_prereleases_and_bad_json(self):
-        valid = {"tag_name": LZ4_RELEASE, "draft": False, "prerelease": False}
-        for changes in ({"draft": True}, {"prerelease": True}, {"draft": 0},
-                        {"tag_name": "main"}, {"tag_name": None}):
-            with self.subTest(changes=changes), patch("upstream_policy.fetch_bytes", return_value=json.dumps(valid | changes).encode()):
-                with self.assertRaises(RuntimeError):
-                    latest_release("lz4/lz4")
-        for raw in (b"[]", b"{}", b'{"tag_name":"v1.0.0","tag_name":"v2.0.0"}', b'{"draft":NaN}'):
-            with self.subTest(raw=raw), patch("upstream_policy.fetch_bytes", return_value=raw):
-                with self.assertRaises(RuntimeError):
-                    latest_release("lz4/lz4")
-        with patch("upstream_policy.fetch_bytes", return_value=json.dumps(valid).encode()):
+    def _redirect(self, *responses):
+        """Answer each request with an HTTP status, Location pair or an exception."""
+        def reply(request, timeout):
+            self.assertEqual(request.get_method(), "HEAD")
+            self.assertEqual(request.full_url, "https://github.com/lz4/lz4/releases/latest")
+            response = queue.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            code, location = response
+            raise urllib.error.HTTPError(request.full_url, code, "", {"Location": location}, io.BytesIO())
+        queue = list(responses)
+        opener = MagicMock()
+        opener.open.side_effect = reply
+        return patch("upstream_policy.urllib.request.build_opener", return_value=opener)
+
+    def test_latest_release_is_the_tag_github_redirects_to(self):
+        page = f"https://github.com/lz4/lz4/releases/tag/{LZ4_RELEASE}"
+        with self._redirect((302, page)):
+            self.assertEqual(latest_release("lz4/lz4"), LZ4_RELEASE)
+        with self._redirect(urllib.error.URLError("temporary"), (429, ""), (302, page)), \
+             patch("upstream_policy.time.sleep"):
             self.assertEqual(latest_release("lz4/lz4"), LZ4_RELEASE)
 
-    def test_latest_release_falls_back_to_web_redirect_on_api_rate_limit(self):
-        class FakeOpener:
-            def __init__(self, location, code=302):
-                self.location = location
-                self.code = code
-                self.calls = 0
-
-            def open(self, req, timeout=30):
-                self.calls += 1
-                raise urllib.error.HTTPError(
-                    req.full_url, self.code, "Found", {"Location": self.location}, io.BytesIO()
-                )
-
-        opener = FakeOpener(f"https://github.com/lz4/lz4/releases/tag/{LZ4_RELEASE}")
-        with patch("upstream_policy.fetch_bytes",
-                   side_effect=RuntimeError("Cannot verify upstream https://api.github.com/repos/lz4/lz4/releases/latest: HTTP 403; no stale fallback")), \
-             patch("upstream_policy.urllib.request.build_opener", return_value=opener):
-            self.assertEqual(latest_release("lz4/lz4"), LZ4_RELEASE)
-        self.assertEqual(opener.calls, 1)
-
-        bad_opener = FakeOpener("https://github.com/other/repo/releases/tag/v1.0.0")
-        with patch("upstream_policy.fetch_bytes",
-                   side_effect=RuntimeError("Cannot verify upstream https://api.github.com/repos/lz4/lz4/releases/latest: HTTP 429; no stale fallback")), \
-             patch("upstream_policy.urllib.request.build_opener", return_value=bad_opener):
-            with self.assertRaisesRegex(RuntimeError, "Unexpected release redirect"):
-                latest_release("lz4/lz4")
-
-        non_rate_limit = RuntimeError("Cannot verify upstream https://api.github.com/repos/lz4/lz4/releases/latest: HTTP 404; no stale fallback")
-        with patch("upstream_policy.fetch_bytes", side_effect=non_rate_limit), \
-             patch("upstream_policy.urllib.request.build_opener") as build_opener:
-            with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
-                latest_release("lz4/lz4")
-            build_opener.assert_not_called()
+    def test_unexpected_release_redirect_is_fatal(self):
+        # No release, renamed repository, unsupported tag, other host, no target.
+        for location in ("https://github.com/lz4/lz4/releases", "https://github.com/other/repo/releases/tag/v1.0.0",
+                         "https://github.com/lz4/lz4/releases/tag/v1.0.0-rc1", "https://github.com/lz4/lz4/releases/tag/main",
+                         "https://example.test/lz4/lz4/releases/tag/v1.0.0", ""):
+            with self.subTest(location=location), self._redirect((302, location)):
+                with self.assertRaisesRegex(RuntimeError, "Unexpected latest release"):
+                    latest_release("lz4/lz4")
+        with self._redirect((404, "")), self.assertRaisesRegex(RuntimeError, "HTTP 404"):
+            latest_release("lz4/lz4")
+        with patch("upstream_policy.urllib.request.build_opener"), \
+             self.assertRaisesRegex(RuntimeError, "Expected a release redirect"):
+            latest_release("lz4/lz4")
 
     def test_response_size_is_bounded(self):
         with patch("upstream_policy.MAX_RESPONSE_BYTES", 16), \
@@ -160,6 +149,15 @@ class FetchProtocolTests(unittest.TestCase):
             self.assertEqual(fetch_bytes("https://example.test/source"), b"fresh")
             self.assertEqual(request.call_count, 2)
             sleep.assert_called_once_with(1)
+
+    def test_transfer_cut_short_is_retried(self):
+        for dropped in (ConnectionResetError("reset"), http.client.IncompleteRead(b"par")):
+            broken = MagicMock()
+            broken.__exit__.return_value = False
+            broken.__enter__.return_value.read.side_effect = dropped
+            with self.subTest(error=dropped), patch("upstream_policy.time.sleep"), \
+                 patch("upstream_policy.urllib.request.urlopen", side_effect=[broken, io.BytesIO(b"whole")]):
+                self.assertEqual(fetch_bytes("https://example.test/source"), b"whole")
 
     def test_persistent_network_error_is_fatal_after_bounded_retries(self):
         with patch("upstream_policy.time.sleep"), \
@@ -186,11 +184,9 @@ class FetchProtocolTests(unittest.TestCase):
             self.assertNotIn("sensitive", repr(headers))
             self.assertNotIn("authorization", {k.lower() for k, _ in headers})
 
-    def test_non_https_and_invalid_attempt_counts_are_rejected(self):
-        for url, attempts in (("http://example.test", 1), ("https://example.test", 0),
-                              ("https://example.test", 4)):
-            with self.subTest(url=url, attempts=attempts), self.assertRaises(ValueError):
-                fetch_bytes(url, attempts=attempts)
+    def test_non_https_is_rejected(self):
+        with self.assertRaises(ValueError):
+            fetch_bytes("http://example.test")
 
 
 class UpstreamRecordTests(unittest.TestCase):
@@ -263,21 +259,19 @@ class UpstreamRecordTests(unittest.TestCase):
         gki = target.GKITarget(config.gki_tag, config.gki_commit, config.kernel_version,
                                config.manifest_branch, config.manifest_commit,
                                config.official_build_id, config.source_projects)
+        commits = {repo["repo_url"]: getattr(config, f"{name}_commit") for name, repo in BRANCH_SOURCES.items()}
         with tempfile.TemporaryDirectory() as temp, \
              patch("build.check_reviewed_upstreams", return_value={"reviewed_ports": expected_reviewed_ports(), "actions": expected_actions()}), \
              patch("build.resolve_gki", return_value=gki), \
-             patch("build.resolve_sukisu", return_value=("", config.sukisu_commit)), \
-             patch("build.resolve_susfs", return_value=config.susfs_commit), \
-             patch("build.resolve_sukisu_patch", return_value=config.sukisu_patch_commit), \
-             patch("build.resolve_anykernel", return_value=config.anykernel_commit), \
-             patch("build.resolve_branch", return_value=config.repo_commit), \
+             patch("build.resolve_branch", side_effect=lambda repo: commits[repo["repo_url"]]), \
              patch("build.KernelBuilder") as builder, \
              patch("source_lock.builder_revision", return_value="0" * 40), \
              patch("source_lock.builder_dirty", return_value=False):
             self.assertEqual(main(["--resolve-only", "--workspace", temp]), 0)
             builder.assert_not_called()
             replay = load_sources(Path(temp) / "sources.json")
-            self.assertEqual(replay.sukisu_commit, config.sukisu_commit)
+            for name in BRANCH_SOURCES:
+                self.assertEqual(getattr(replay, f"{name}_commit"), getattr(config, f"{name}_commit"))
             self.assertEqual(replay.upstream_status["explicit_commit_overrides"], [])
             self.assertEqual(replay.upstream_status["components"]["susfs"]["selection"],
                              "latest-branch-at-resolution")
@@ -316,7 +310,6 @@ class SelectionAndWorkflowTests(unittest.TestCase):
         text = (REPO_ROOT / ".github/workflows/kernel-build.yml").read_text()
         self.assertLess(text.index("- name: Resolve current dependencies once"),
                         text.index("- name: Install kernel build dependencies"))
-        self.assertIn('from config import KSU_REPO_CONFIG', text)
         self.assertIn("check-latest: true", text)
         self.assertIn("python-version: '3.12'", text)
 

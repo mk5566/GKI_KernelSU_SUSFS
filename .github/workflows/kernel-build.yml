@@ -2,19 +2,12 @@ name: Kernel Build
 
 on:
   workflow_dispatch:
-    inputs:
-      sukisu_channel:
-        description: SukiSU source (both choices follow latest upstream; kernel and manager UAPI must match)
-        required: true
-        type: choice
-        options: [stable, dev]
-        default: stable
 
 permissions:
   contents: read
 
 concurrency:
-  group: kernel-build-${{ github.ref }}-${{ inputs.sukisu_channel }}
+  group: kernel-build-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -25,7 +18,6 @@ jobs:
       GKI_WORKSPACE: /tmp/gki-build
       PYTHONUTF8: "1"
       GIT_TERMINAL_PROMPT: "0"
-      INPUT_SUKISU_CHANNEL: ${{ inputs.sukisu_channel }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,10 +34,13 @@ jobs:
           git diff --check
       - name: Resolve current dependencies once
         shell: bash
+        id: sources
         run: |
           set -euo pipefail
-          python3 .github/workflows/scripts/build.py --resolve-only \
-            --sukisu-channel "$INPUT_SUKISU_CHANNEL" --workspace "$GKI_WORKSPACE"
+          python3 .github/workflows/scripts/build.py --resolve-only --workspace "$GKI_WORKSPACE"
+          jq -er '"name=\(.artifact_stem)", "sukisu_commit=\(.sukisu_commit)",
+            "sukisu_url=\(.upstream_status.components.sukisu.repo_url)"' \
+            "$GKI_WORKSPACE/sources.json" >> "$GITHUB_OUTPUT"
       - name: Install kernel build dependencies
         shell: bash
         run: bash .github/workflows/scripts/ci_runner.sh dependencies
@@ -54,10 +49,11 @@ jobs:
         run: bash .github/workflows/scripts/ci_runner.sh memory
       - name: Run builder tests
         shell: bash
+        env:
+          commit: ${{ steps.sources.outputs.sukisu_commit }}
+          repo_url: ${{ steps.sources.outputs.sukisu_url }}
         run: |
           set -euo pipefail
-          commit="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sukisu_commit"])' "$GKI_WORKSPACE/sources.json")"
-          repo_url="$(python3 -c 'import sys; sys.path.insert(0,".github/workflows/scripts"); from config import KSU_REPO_CONFIG; print(KSU_REPO_CONFIG["repo_url"])')"
           git init "$RUNNER_TEMP/sukisu-upstream"
           git -C "$RUNNER_TEMP/sukisu-upstream" fetch --depth=1 "$repo_url" "$commit"
           git -C "$RUNNER_TEMP/sukisu-upstream" checkout --detach FETCH_HEAD
@@ -73,26 +69,14 @@ jobs:
           bash .github/workflows/scripts/ci_runner.sh build \
             --sources "$GKI_WORKSPACE/sources.json" \
             --workspace "$GKI_WORKSPACE"
-      - name: Publish boot.img and AnyKernel3.zip
-        id: publish
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          cp "$GKI_WORKSPACE/boot.img" artifacts/boot.img
-          cp "$GKI_WORKSPACE/AnyKernel3.zip" artifacts/AnyKernel3.zip
-          find artifacts -type f -printf '%p\n' | sort
-          test "$(find artifacts -type f | wc -l)" -eq 2
-          name="$(tr -d '\r\n' < "$GKI_WORKSPACE/artifact_stem.txt")"
-          test -n "$name"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload boot.img and AnyKernel3.zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ steps.publish.outputs.name }}-attempt-${{ github.run_attempt }}
+          name: ${{ steps.sources.outputs.name }}-attempt-${{ github.run_attempt }}
           compression-level: 1
           path: |
-            artifacts/boot.img
-            artifacts/AnyKernel3.zip
+            ${{ env.GKI_WORKSPACE }}/boot.img
+            ${{ env.GKI_WORKSPACE }}/AnyKernel3.zip
           if-no-files-found: error
       - name: Upload successful build evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

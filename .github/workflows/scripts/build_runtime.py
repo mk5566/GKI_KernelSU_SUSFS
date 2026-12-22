@@ -1,6 +1,5 @@
 """Small process and diagnostic helpers independent of kernel integration."""
 import logging
-import os
 import re
 import subprocess
 import time
@@ -58,32 +57,6 @@ def run_git(args: Sequence[str], *, cwd: str | Path | None = None,
                        attempt, attempts, detail)
         time.sleep(2 ** attempt)
     raise AssertionError("unreachable")
-
-
-class ShellCommand:
-    def __init__(self, cwd: str | None = None, env: Mapping[str, str] | None = None):
-        self.cwd = cwd
-        self.env = dict(os.environ if env is None else env)
-
-    def run(self, cmd: str | Sequence[str], check: bool = True,
-            capture_output: bool = False, shell: bool | None = None,
-            timeout: int | None = None) -> subprocess.CompletedProcess[str]:
-        # Shell evaluation is reserved for explicitly supplied shell programs.
-        # All paths and external values should use argv sequences.
-        if shell is None:
-            shell = isinstance(cmd, str)
-        logger.info("Running: %s", cmd)
-        try:
-            return subprocess.run(cmd, shell=shell, cwd=self.cwd, env=self.env,
-                                  capture_output=capture_output, text=True,
-                                  timeout=timeout, check=check)
-        except subprocess.CalledProcessError as exc:
-            logger.error("Command failed (exit %s): %s", exc.returncode,
-                         exc.stderr or exc.stdout or str(exc))
-            raise
-        except subprocess.TimeoutExpired:
-            logger.error("Command timed out: %s", cmd)
-            raise
 
 
 def log_excerpt(path: Path, limit: int = 60, max_chars: int = 6000) -> str:

@@ -1,7 +1,8 @@
 """The one patch set this kernel always builds."""
 from dataclasses import dataclass
 from pathlib import Path
-from config import REPO_ROOT
+from config import ANDROID_FAMILY, CHECKOUT_DIRS, REPO_ROOT, SUSFS_PATCH
+from integrity import sha256
 
 
 GROUPS = ("lz4", "zram", "bbr", "tweaks")
@@ -42,26 +43,29 @@ def make_patch_plan():
     return PatchPlan(**groups)
 
 
-def integration_sequence(config, workspace):
-    """Expected complete sequence, including root/SUSFS glue outside APPLY_ORDER."""
+def integration_sequence(workspace):
+    """Every patch and its target tree, in order. The builder applies exactly this."""
     workspace = Path(workspace)
-    plan = make_patch_plan()
-    common = f"{config.config_name}/common"
-    entries = [(REPO_ROOT / "patches/susfs/0001-sukisu-quiet-production.patch",
-                f"{config.config_name}/KernelSU"),
-               (workspace / "susfs4ksu/kernel_patches" / config.get_susfs_patch_filename(), common),
-               (REPO_ROOT / "patches/susfs/0002-susfs-ratelimit-log-fallback.patch", common),
-               (REPO_ROOT / "patches/susfs/0003-susfs-no-priority-uid-filter.patch", common)]
-    return tuple(entries + [(path, common) for path in plan.all])
+    common = f"{ANDROID_FAMILY}/common"
+    susfs = REPO_ROOT / "patches/susfs"
+    return (
+        (susfs / "0001-sukisu-quiet-production.patch", CHECKOUT_DIRS["sukisu"]),
+        # The complete upstream filesystem patch. Slicing it breaks consistency
+        # with the KernelSU side; mount-only is a Kconfig selection instead.
+        (workspace / CHECKOUT_DIRS["susfs"] / "kernel_patches" / SUSFS_PATCH, common),
+        (susfs / "0002-susfs-ratelimit-log-fallback.patch", common),
+        (susfs / "0003-susfs-no-priority-uid-filter.patch", common),
+        *((path, common) for path in make_patch_plan().all),
+    )
 
 
-def expected_patch_records(config, workspace):
-    from integrity import sha256
-    workspace = Path(workspace)
-    records = []
-    for number, (path, target) in enumerate(integration_sequence(config, workspace), 1):
-        anchor = REPO_ROOT if path.is_relative_to(REPO_ROOT) else workspace
-        records.append({"sequence": number, "path": path.relative_to(anchor).as_posix(),
-                        "origin": "builder" if anchor == REPO_ROOT else "workspace",
-                        "sha256": sha256(path), "target": target})
-    return records
+def patch_record(sequence, path, target, workspace):
+    anchor = REPO_ROOT if path.is_relative_to(REPO_ROOT) else Path(workspace)
+    return {"sequence": sequence, "path": path.relative_to(anchor).as_posix(),
+            "origin": "builder" if anchor == REPO_ROOT else "workspace",
+            "sha256": sha256(path), "target": target}
+
+
+def expected_patch_records(workspace):
+    return [patch_record(number, path, target, workspace)
+            for number, (path, target) in enumerate(integration_sequence(workspace), 1)]

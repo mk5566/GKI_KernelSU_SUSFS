@@ -27,3 +27,11 @@ default 16 KiB hash table is retained.
 The exported GKI `include/linux/lz4.h` and `lib/lz4` are untouched. Their
 stream layouts, calling conventions and CRCs must remain compatible with
 vendor modules. The old global 1.9.4 replacement patch is removed.
+
+Signed-size guards protect the crypto API's unsigned lengths before they reach the
+codec's `int` parameters, and negative results are still treated as errors.
+
+`tests/test_lz4_native.py` compiles this exact source with host Clang, ASan and
+UBSan. It covers repeated-state round trips, undersized buffers and malformed
+input. It does not cover the kernel crypto wrapper, allocator alignment,
+concurrency or AArch64 paths, and no speed gain on the device has been measured.
